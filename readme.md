@@ -20,6 +20,11 @@ python3 scripts/download_wikipedia.py --limit 1000 --output wikipedia.jsonl
 # Index documents, check server logs for progress
 python3 scripts/index_wikipedia.py wikipedia.jsonl
 
+# Index documents
+curl -X POST http://127.0.0.1:3000/ \
+  -H 'Content-Type: application/json' \
+  -d '{"upsert_rows":[{"id":1,"name":"notes.txt","text":"something cool"}]}'
+
 # Run a query
-curl 'http://127.0.0.1:3000/search?q=something+cool'
+curl 'http://127.0.0.1:3000/query?q=something+cool'
 ```

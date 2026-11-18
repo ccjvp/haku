@@ -40,18 +40,30 @@ fn bench(c: &mut Criterion) {
 
                 for _ in 0..iters {
                     let dir = tempdir().unwrap();
-                    let mut args = Args::parse_from(["bm25-bench"]);
-                    args.index_dir = dir.path().join("index");
-                    args.cache_dir = dir.path().join("cache");
-                    args.docs_dir = dir.path().join("docs");
-                    args.wal_dir = dir.path().join("wal");
+                    let index_dir = dir.path().join("index").display().to_string();
+                    let cache_dir = dir.path().join("cache").display().to_string();
+                    let docs_dir = dir.path().join("docs").display().to_string();
+                    let wal_dir = dir.path().join("wal").display().to_string();
+
+                    let args = Args::parse_from([
+                        "bm25-bench",
+                        "--index-dir",
+                        &index_dir,
+                        "--cache-dir",
+                        &cache_dir,
+                        "--docs-dir",
+                        &docs_dir,
+                        "--wal-dir",
+                        &wal_dir,
+                    ]);
+
                     let io = Arc::new(IO::new(&args));
                     let index = runtime.block_on(BM25::open(io.clone(), &args)).unwrap();
 
                     let started = Instant::now();
                     runtime.block_on(async {
-                        for doc in docs {
-                            index.add(black_box(doc)).await.unwrap();
+                        for (id, doc) in docs.iter().enumerate() {
+                            index.add(id as u64, black_box(doc)).await.unwrap();
                         }
                     });
                     elapsed += started.elapsed();

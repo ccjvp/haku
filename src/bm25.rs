@@ -1,5 +1,5 @@
-use crate::{args::Args, bitmap::Bitmap, io::IO, tokenizer::tokenize};
-use anyhow::{Result, ensure};
+use crate::{args::Args, bitmap::Bitmap, io::IO, tokenizer::tokenize, wal};
+use anyhow::{Result, bail, ensure};
 use bytemuck::{CheckedBitPattern, NoUninit, bytes_of, checked::try_pod_read_unaligned};
 use parking_lot::{Mutex, RwLock};
 use std::{
@@ -7,11 +7,10 @@ use std::{
     collections::HashMap,
     sync::{
         Arc,
-        atomic::{AtomicU32, AtomicU64, AtomicUsize},
+        atomic::{AtomicU32, AtomicUsize},
     },
     time::Instant,
 };
-use tokio::fs;
 
 #[derive(Clone, Copy, Default)]
 struct ScalarLeaf {
@@ -576,12 +575,12 @@ impl Header {
 }
 
 pub struct BM25 {
+    io: Arc<IO>,
     header: RwLock<Header>,
     to_remove: Mutex<Vec<NodeRef>>,
     update_guard: tokio::sync::Mutex<()>,
     active_readers: AtomicUsize,
     buf_id: AtomicU32,
-    doc_id: AtomicU64,
     node4: RwLock<Allocator<Node4, 4946, 78>>,
     node16: RwLock<Allocator<Node16, 1600, 25>>,
     node48: RwLock<Allocator<Node48, 384, 6>>,
@@ -594,16 +593,15 @@ impl BM25 {
     pub async fn open(io: Arc<IO>, args: &Args) -> Result<Self> {
         args.create_dirs().await?;
 
-        let path = args.index_dir.join("bm25");
-        let handle = io.get(path.to_str().unwrap()).await;
+        let path = args.index_dir.join("bm25")?;
 
         let mut bm25 = Self {
+            io: io.clone(),
             header: RwLock::new(Header::new(NodeRef::default(), NodeRef::default())),
             to_remove: Mutex::new(Vec::new()),
             update_guard: tokio::sync::Mutex::new(()),
             active_readers: AtomicUsize::new(0),
             buf_id: AtomicU32::new(0),
-            doc_id: AtomicU64::new(0),
             terms: RwLock::new(Allocator::new(NodeKind::TermLeaf)),
             scalars: RwLock::new(Allocator::new(NodeKind::ScalarLeaf)),
             node4: RwLock::new(Allocator::new(NodeKind::Node4)),
@@ -615,26 +613,11 @@ impl BM25 {
         let term_root = bm25.terms.write().add(TermLeaf::default(), &bm25)?;
         let doc_root = NodeRef::default();
 
-        let header: Header = match handle {
-            Ok(handle) => {
-                let b = io.read(handle).await?;
-                try_pod_read_unaligned(&b).unwrap()
-            }
-            Err(_) => {
-                let header = Header::new(term_root, doc_root);
-                io.write(path.to_str().unwrap(), bytes_of(&header)).await?;
-
-                header
-            }
-        };
+        let header = Header::new(term_root, doc_root);
+        io.write(&path, bytes_of(&header)).await?;
 
         *bm25.header.get_mut() = header;
         Ok(bm25)
-    }
-
-    fn get_doc_id(&self) -> u64 {
-        self.doc_id
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     }
 
     fn get_buf_id(&self) -> u32 {
@@ -1183,15 +1166,13 @@ impl BM25 {
 
         if let Some((index, mut header)) = term {
             let old_postings = header.postings;
-            let (postings, updated_freq) = self.update_postings(old_postings, doc_id, freq).await?;
+            let postings = self.update_postings(old_postings, doc_id, freq).await?;
             header.postings = postings;
 
-            if freq == updated_freq {
-                header.doc_count = match header.doc_count.checked_add(1) {
-                    Some(doc_count) => doc_count,
-                    None => anyhow::bail!("term document count overflow"),
-                };
-            }
+            header.doc_count = match header.doc_count.checked_add(1) {
+                Some(doc_count) => doc_count,
+                None => anyhow::bail!("term document count overflow"),
+            };
 
             {
                 let mut terms = self.terms.write();
@@ -1237,8 +1218,7 @@ impl BM25 {
 
     async fn create_postings(&self, doc_id: u64, freq: u32) -> Result<NodeRef> {
         let node = NodeRef::default();
-        let (root, _) = self.update_postings(node, doc_id, freq).await?;
-        Ok(root)
+        self.update_postings(node, doc_id, freq).await
     }
 
     async fn insert_term(
@@ -1383,22 +1363,16 @@ impl BM25 {
         root: NodeRef,
         doc_id: u64,
         token_count: u32,
-    ) -> Result<(NodeRef, u32)> {
+    ) -> Result<NodeRef> {
         let (root, node_ref) = self
             .leaf_or_create(root, doc_id, NodeKind::ScalarLeaf)
             .await?;
 
-        let prev = self.scalars.read().get(node_ref)?.value;
-        let updated_freq = match prev.checked_add(token_count) {
-            Some(updated_freq) => updated_freq,
-            None => anyhow::bail!("term frequency overflow"),
-        };
-
-        let new_leaf = ScalarLeaf::new(updated_freq);
+        let new_leaf = ScalarLeaf::new(token_count);
         let mut postings = self.scalars.write();
         postings.update(node_ref, &new_leaf)?;
 
-        Ok((root, updated_freq))
+        Ok(root)
     }
 
     async fn set_doc_length(&self, doc_id: u64, len: u32) -> Result<()> {
@@ -1451,9 +1425,16 @@ impl BM25 {
         Ok((updated_ref, child_ref, true))
     }
 
+    async fn upsert(&self, doc_id: u64, doc: &str) -> Result<()> {
+        self.add(doc_id, doc).await
+    }
+
+    async fn _remove(&self, _doc_id: u64) -> Result<()> {
+        todo!("If the doc exists remove all it's contribution")
+    }
+
     // TODO: CAS
-    pub async fn add(&self, doc: &str) -> Result<()> {
-        let doc_id = self.get_doc_id();
+    pub async fn add(&self, doc_id: u64, doc: &str) -> Result<()> {
         let tokens = tokenize(doc);
 
         let old_root = self.header.read().term_root;
@@ -1497,19 +1478,15 @@ impl BM25 {
                         let Some(&key) = bytes.get(pos) else {
                             let (old_postings, doc_count) = self.get_node_postings(node_ref)?;
 
-                            let (postings, updated_freq) = if old_postings.kind == NodeKind::Empty {
-                                (self.create_postings(doc_id, freq).await?, freq)
+                            let postings = if old_postings.kind == NodeKind::Empty {
+                                self.create_postings(doc_id, freq).await?
                             } else {
                                 self.update_postings(old_postings, doc_id, freq).await?
                             };
 
-                            let doc_count = if freq == updated_freq {
-                                match doc_count.checked_add(1) {
-                                    Some(count) => count,
-                                    None => anyhow::bail!("term document count overflow"),
-                                }
-                            } else {
-                                doc_count
+                            let doc_count = match doc_count.checked_add(1) {
+                                Some(count) => count,
+                                None => anyhow::bail!("term document count overflow"),
                             };
 
                             self.set_postings(node_ref, postings, doc_count)?;
@@ -1618,15 +1595,9 @@ impl BM25 {
     pub async fn update(&self, args: Arc<Args>) -> Result<()> {
         let _guard = self.update_guard.lock().await;
 
-        let mut entries = fs::read_dir(&args.wal_dir).await?;
-        let mut sources = Vec::new();
-        while let Some(entry) = entries.next_entry().await? {
-            if entry.file_type().await?.is_file() {
-                sources.push(entry.path());
-            }
-        }
-
-        let total = sources.len();
+        let mut cursor = wal::read_sequence(&self.io, &args.wal_dir, "cursor").await?;
+        let next_id = wal::read_sequence(&self.io, &args.wal_dir, "next_id").await?;
+        let total = usize::try_from(next_id.saturating_sub(cursor))?;
         let started = Instant::now();
         let mut last_info = Instant::now();
 
@@ -1634,23 +1605,21 @@ impl BM25 {
             tracing::info!(total, "Indexing documents");
         }
 
-        for (index, source) in sources.into_iter().enumerate() {
-            let filename = source
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned();
+        let mut processed = 0usize;
+        while cursor < next_id {
+            let doc = wal::read_document(&self.io, &args.wal_dir, cursor).await?;
 
-            let bytes = fs::read(&source).await?;
-            let doc = std::str::from_utf8(&bytes)?;
-
-            self.add(doc).await?;
+            self.upsert(doc.id, &doc.text).await?;
             self.remove_nodes().await?;
 
-            let dest = args.docs_dir.join(filename);
-            fs::rename(source, dest).await?;
+            cursor = match cursor.checked_add(1) {
+                Some(c) => c,
+                None => bail!("WAL document id overflow"),
+            };
 
-            let processed = index + 1;
+            wal::write_sequence(&self.io, &args.wal_dir, "cursor", cursor).await?;
+            processed += 1;
+
             if last_info.elapsed().as_secs() >= 1 || processed == total {
                 let percent = processed as f64 / total as f64 * 100.0;
 

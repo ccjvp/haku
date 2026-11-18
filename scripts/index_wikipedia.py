@@ -4,7 +4,6 @@ import argparse
 import json
 import time
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote
 from urllib.request import Request, urlopen
 
 
@@ -22,12 +21,6 @@ def main():
         default=0.0,
         help="seconds to wait between successful posts",
     )
-    parser.add_argument(
-        "--max-bytes",
-        type=int,
-        default=8 * 1024 * 1024,
-        help="skip articles larger than this (match the server's --max-chunk-size)",
-    )
     args = parser.parse_args()
     base_url = args.server.rstrip("/")
 
@@ -40,25 +33,23 @@ def main():
                 continue
             try:
                 article = json.loads(line)
-                name = str(article["id"])
-                text = f"{article.get('title', '')}\n\n{article['text']}"
-            except (json.JSONDecodeError, KeyError, TypeError) as error:
+                row = dict(article)
+                row["id"] = int(row["id"])
+            except (json.JSONDecodeError, TypeError, KeyError, ValueError) as error:
                 raise SystemExit(
                     f"Invalid article on line {line_number}: {error}"
                 ) from error
 
-            # The server stores each POST body as a document and defaults to an 8 MiB limit.
-            body = text.encode("utf-8")
-            if len(body) > args.max_bytes:
-                print(
-                    f"Skipping {name}: article exceeds --max-bytes ({args.max_bytes:,})",
-                    flush=True,
-                )
-                continue
+            article_name = row.get("title") or row.get("id", "?")
+            # Preserve all row fields, converting only id to the server's numeric type.
+            body = json.dumps(
+                {"upsert_rows": [row]},
+                ensure_ascii=False,
+            ).encode("utf-8")
             request = Request(
-                f"{base_url}/{quote(name, safe='')}",
+                base_url,
                 data=body,
-                headers={"Content-Type": "text/plain; charset=utf-8"},
+                headers={"Content-Type": "application/json"},
                 method="POST",
             )
 
@@ -72,11 +63,11 @@ def main():
                     break
                 except HTTPError as error:
                     detail = error.read().decode("utf-8", errors="replace")
-                    message = f"HTTP {error.code} for article {name}: {detail}"
+                    message = f"HTTP {error.code} for article {article_name}: {detail}"
                     if error.code < 500 or attempt == args.retries:
                         raise SystemExit(message) from error
                 except (URLError, TimeoutError) as error:
-                    message = f"Request failed for article {name}: {error}"
+                    message = f"Request failed for article {article_name}: {error}"
                     if attempt == args.retries:
                         raise SystemExit(message) from error
                 time.sleep(min(2**attempt, 30))

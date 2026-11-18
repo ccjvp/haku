@@ -1,28 +1,23 @@
 use haku::Args;
 use haku::BM25;
 use haku::IO;
+use haku::wal;
+use haku::wal::WalDoc;
 use hyper::Method;
 use hyper::{Body, Request, Response, Server, StatusCode, body, header, service};
 use std::{convert::Infallible, net::SocketAddr, sync::Arc};
 
 pub async fn serve(io: Arc<IO>, args: Arc<Args>, bm25: Arc<BM25>) -> anyhow::Result<()> {
     let address = SocketAddr::from(([127, 0, 0, 1], 3000));
-    let max_upload_size = args.max_chunk_size;
 
     let make_service = service::make_service_fn(move |_| {
-        let io = io.clone();
         let args = args.clone();
         let bm25 = bm25.clone();
+        let io = io.clone();
 
         async move {
             Ok::<_, Infallible>(service::service_fn(move |request| {
-                handle_request(
-                    io.clone(),
-                    args.clone(),
-                    bm25.clone(),
-                    max_upload_size,
-                    request,
-                )
+                handle_request(io.clone(), args.clone(), bm25.clone(), request)
             }))
         }
     });
@@ -33,18 +28,8 @@ pub async fn serve(io: Arc<IO>, args: Arc<Args>, bm25: Arc<BM25>) -> anyhow::Res
     Ok(())
 }
 
-fn get_name(request: &Request<Body>) -> Option<String> {
-    let name = request.uri().path().trim_start_matches('/').to_owned();
-
-    if name.is_empty() || name.contains('/') || name == "." || name == ".." {
-        return None;
-    }
-
-    Some(name)
-}
-
 fn get_search_query(request: &Request<Body>) -> Option<String> {
-    if request.uri().path() != "/search" {
+    if request.uri().path() != "/query" {
         return None;
     }
 
@@ -57,12 +42,11 @@ fn get_search_query(request: &Request<Body>) -> Option<String> {
 async fn handle_post(
     io: Arc<IO>,
     args: Arc<Args>,
-    max_upload_size: usize,
     request: Request<Body>,
 ) -> Result<Response<Body>, Infallible> {
-    let Some(name) = get_name(&request) else {
-        return Ok(response(StatusCode::BAD_REQUEST));
-    };
+    if request.uri().path() != "/" {
+        return Ok(response(StatusCode::NOT_FOUND));
+    }
 
     let content_type = request
         .headers()
@@ -70,30 +54,35 @@ async fn handle_post(
         .map(|v| v.to_str().ok())
         .flatten();
 
-    if content_type.is_none_or(|v| !v.starts_with("text/")) {
+    if content_type.is_none_or(|v| !v.starts_with("application/json")) {
         return Ok(response(StatusCode::UNSUPPORTED_MEDIA_TYPE));
     }
 
     let body = match body::to_bytes(request.into_body()).await {
-        Ok(body) if body.len() <= max_upload_size => body,
-        Ok(_) => {
-            return Ok(response(StatusCode::PAYLOAD_TOO_LARGE));
-        }
+        Ok(body) => body,
         Err(error) => {
             tracing::warn!(%error, "failed to read upload body");
             return Ok(response(StatusCode::BAD_REQUEST));
         }
     };
 
-    let wal_path = args.wal_dir.join(name);
-    let wal_path = wal_path.to_str().unwrap();
-    Ok(match io.write(wal_path, &body).await {
-        Ok(()) => response(StatusCode::CREATED),
+    #[derive(serde::Deserialize)]
+    struct UpsertRequest {
+        upsert_rows: Vec<WalDoc>,
+    }
+
+    let docs = match serde_json::from_slice::<UpsertRequest>(&body) {
+        Ok(request) if !request.upsert_rows.is_empty() => request.upsert_rows,
+        _ => return Ok(response(StatusCode::BAD_REQUEST)),
+    };
+
+    match wal::append(&io, &args.wal_dir, &docs).await {
+        Ok(_) => Ok(response(StatusCode::CREATED)),
         Err(error) => {
-            tracing::error!(%error, %wal_path, "failed to save upload");
-            response(StatusCode::INTERNAL_SERVER_ERROR)
+            tracing::error!(%error, "failed to save upload");
+            Ok(response(StatusCode::INTERNAL_SERVER_ERROR))
         }
-    })
+    }
 }
 
 async fn handle_get(bm25: Arc<BM25>, request: Request<Body>) -> Result<Response<Body>, Infallible> {
@@ -108,13 +97,15 @@ async fn handle_get(bm25: Arc<BM25>, request: Request<Body>) -> Result<Response<
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(body))
                 .unwrap()),
-
             Err(error) => {
                 tracing::error!(%error, "failed to serialize search results");
                 Ok(response(StatusCode::INTERNAL_SERVER_ERROR))
             }
         },
-        Err(_) => Ok(response(StatusCode::INTERNAL_SERVER_ERROR)),
+        Err(error) => {
+            tracing::error!(%error, "search failed");
+            Ok(response(StatusCode::INTERNAL_SERVER_ERROR))
+        }
     }
 }
 
@@ -122,11 +113,11 @@ async fn handle_request(
     io: Arc<IO>,
     args: Arc<Args>,
     bm25: Arc<BM25>,
-    max_upload_size: usize,
+
     request: Request<Body>,
 ) -> Result<Response<Body>, Infallible> {
     match request.method() {
-        &Method::POST => handle_post(io, args, max_upload_size, request).await,
+        &Method::POST => handle_post(io, args, request).await,
         &Method::GET => handle_get(bm25, request).await,
         _ => Ok(response(StatusCode::METHOD_NOT_ALLOWED)),
     }

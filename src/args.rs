@@ -1,13 +1,19 @@
+use crate::io::Location;
 use clap::Parser;
-use std::path::PathBuf;
+
+fn parse_location(value: &str) -> Result<Location, String> {
+    Location::from_str(value).map_err(|error| error.to_string())
+}
 
 fn positive_usize(value: &str) -> Result<usize, String> {
     let value = value
         .parse::<usize>()
         .map_err(|_| "must be a positive integer".to_owned())?;
+
     if value == 0 {
         return Err("must be greater than zero".to_owned());
     }
+
     Ok(value)
 }
 
@@ -19,7 +25,10 @@ impl Args {
             &self.wal_dir,
             &self.cache_dir,
         ] {
-            tokio::fs::create_dir_all(dir).await?;
+            match dir {
+                Location::File(path) => tokio::fs::create_dir_all(path).await?,
+                Location::Uri(_) => anyhow::bail!("directory locations must be file paths"),
+            }
         }
 
         Ok(())
@@ -31,18 +40,14 @@ impl Args {
 pub struct Args {
     #[arg(long)]
     pub no_cache: bool,
-    #[arg(long, default_value = "data/index")]
-    pub index_dir: PathBuf,
-    #[arg(long, default_value = "data/docs")]
-    pub docs_dir: PathBuf,
-    #[arg(long, default_value = "data/wal")]
-    pub wal_dir: PathBuf,
-    #[arg(long, default_value = "data/cache")]
-    pub cache_dir: PathBuf,
-    #[arg(long, default_value_t = 1024 * 1024 * 1024, value_parser = positive_usize, help = "maximum in-memory cache size in bytes")]
-    pub cache_capacity: usize,
+    #[arg(long, default_value = "data/index", value_parser = parse_location)]
+    pub index_dir: Location,
+    #[arg(long, default_value = "data/docs", value_parser = parse_location)]
+    pub docs_dir: Location,
+    #[arg(long, default_value = "data/wal", value_parser = parse_location)]
+    pub wal_dir: Location,
+    #[arg(long, default_value = "data/cache", value_parser = parse_location)]
+    pub cache_dir: Location,
     #[arg(long, default_value_t = 32, value_parser = positive_usize)]
     pub max_http_requests: usize,
-    #[arg(long, default_value_t = 8 * 1024 * 1024, value_parser = positive_usize)]
-    pub max_chunk_size: usize,
 }

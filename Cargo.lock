@@ -526,6 +526,7 @@ dependencies = [
  "parking_lot",
  "rand",
  "rust-stemmers",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",
