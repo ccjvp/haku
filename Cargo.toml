@@ -3,6 +3,12 @@ name = "haku"
 version = "0.1.0"
 edition = "2024"
 
+[profile.dev]
+overflow-checks = true
+
+[profile.release]
+overflow-checks = true
+
 [dependencies]
 anyhow = "1"
 bytemuck = { version = "1", features = ["derive"] }

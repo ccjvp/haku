@@ -84,7 +84,7 @@ impl IO {
     pub fn new(args: &Args) -> Self {
         // https://duckdb.org/2026/07/31/asynchronous-io
         let workers = match std::thread::available_parallelism() {
-            Ok(n) => n.get().saturating_mul(4).clamp(2, 256),
+            Ok(n) => (n.get() * 4).clamp(2, 256),
             Err(_) => 8,
         };
 
@@ -274,7 +274,7 @@ impl IO {
             let _permit = http_limit.acquire_owned().await?;
             let mut builder = hyper::Request::get(request_uri);
             if let Some(range) = range.as_ref() {
-                let end = range.end.saturating_sub(1);
+                let end = range.end - 1;
                 let range = format!("bytes={}-{}", range.start, end);
 
                 builder = builder.header("Range", range);

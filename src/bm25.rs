@@ -2,9 +2,10 @@ use crate::{args::Args, bitmap::Bitmap, io::IO, tokenizer::tokenize, wal};
 use anyhow::{Result, bail, ensure};
 use bytemuck::{CheckedBitPattern, NoUninit, bytes_of, checked::try_pod_read_unaligned};
 use parking_lot::{Mutex, RwLock};
+use serde::{Deserialize, Serialize};
 use std::{
     cmp::Ordering,
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     sync::{
         Arc,
         atomic::{AtomicU32, AtomicUsize},
@@ -58,7 +59,9 @@ impl Default for TermLeaf {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, CheckedBitPattern, NoUninit, Default)]
+#[derive(
+    Clone, Copy, PartialEq, Eq, Debug, CheckedBitPattern, NoUninit, Default, Serialize, Deserialize,
+)]
 #[repr(u8)]
 enum NodeKind {
     #[default]
@@ -71,7 +74,9 @@ enum NodeKind {
     ScalarLeaf,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, CheckedBitPattern, NoUninit, Default)]
+#[derive(
+    Clone, Copy, PartialEq, Eq, Debug, CheckedBitPattern, NoUninit, Default, Serialize, Deserialize,
+)]
 #[repr(C)]
 struct NodeRef {
     buf_id: u32,
@@ -552,24 +557,79 @@ impl<T: Copy + Default, const N: usize, const B: usize> Allocator<T, N, B> {
     }
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, CheckedBitPattern, NoUninit)]
+#[derive(Clone, Serialize, Deserialize)]
+struct Roots {
+    // TODO: Compare with hash map
+    fields: BTreeMap<String, NodeRef>,
+}
+
+impl Roots {
+    fn new(schema: Schema) -> Self {
+        let fields: BTreeMap<_, _> = schema
+            .fields
+            .iter()
+            .map(|f| (f.name.clone(), NodeRef::default()))
+            .collect();
+
+        Roots { fields }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum FieldKind {
+    String,
+    Float,
+    Bool,
+    Int,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Field {
+    #[serde(rename = "type")]
+    kind: FieldKind,
+    name: String,
+}
+
+impl Field {
+    fn new(kind: FieldKind, name: &str) -> Self {
+        Self {
+            kind,
+            name: name.to_string(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Schema {
+    fields: Vec<Field>,
+}
+
+impl Schema {
+    fn new(fields: &[Field]) -> Self {
+        Self {
+            fields: fields.to_vec(),
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 struct Header {
     doc_count: u32,
     token_count: u32,
     version: u64,
-    term_root: NodeRef,
-    doc_root: NodeRef,
+    schema: Schema,
+    roots: Roots,
 }
 
 impl Header {
-    fn new(term_root: NodeRef, doc_root: NodeRef) -> Self {
+    fn new(schema: Schema) -> Self {
         Self {
             doc_count: 0,
             token_count: 0,
             version: 0,
-            term_root,
-            doc_root,
+            schema: schema.clone(),
+            roots: Roots::new(schema),
         }
     }
 }
@@ -595,9 +655,17 @@ impl BM25 {
 
         let path = args.index_dir.join("bm25")?;
 
-        let mut bm25 = Self {
+        let schema = Schema::new(&[
+            Field::new(FieldKind::String, "text"),
+            Field::new(FieldKind::Int, "docs"),
+        ]);
+
+        let header = Header::new(schema);
+        io.write(&path, &serde_json::to_vec(&header)?).await?;
+
+        let bm25 = Self {
             io: io.clone(),
-            header: RwLock::new(Header::new(NodeRef::default(), NodeRef::default())),
+            header: RwLock::new(header),
             to_remove: Mutex::new(Vec::new()),
             update_guard: tokio::sync::Mutex::new(()),
             active_readers: AtomicUsize::new(0),
@@ -610,13 +678,6 @@ impl BM25 {
             node256: RwLock::new(Allocator::new(NodeKind::Node256)),
         };
 
-        let term_root = bm25.terms.write().add(TermLeaf::default(), &bm25)?;
-        let doc_root = NodeRef::default();
-
-        let header = Header::new(term_root, doc_root);
-        io.write(&path, bytes_of(&header)).await?;
-
-        *bm25.header.get_mut() = header;
         Ok(bm25)
     }
 
@@ -1376,13 +1437,14 @@ impl BM25 {
     }
 
     async fn set_doc_length(&self, doc_id: u64, len: u32) -> Result<()> {
-        let old_root = self.header.read().doc_root;
+        let old_root = self.get_root("docs")?;
+
         let (root, node_ref) = self
             .leaf_or_create(old_root, doc_id, NodeKind::ScalarLeaf)
             .await?;
 
         if root != old_root {
-            self.header.write().doc_root = root;
+            self.set_root("docs", root)?;
         }
 
         let mut docs = self.scalars.write();
@@ -1437,14 +1499,20 @@ impl BM25 {
     pub async fn add(&self, doc_id: u64, doc: &str) -> Result<()> {
         let tokens = tokenize(doc);
 
-        let old_root = self.header.read().term_root;
-        let mut header_ref = old_root;
+        let old_root = self.get_root("text")?;
+        let mut new_root = match old_root.kind {
+            NodeKind::Empty => {
+                let term_leaf = TermLeaf::default();
+                self.terms.write().add(term_leaf, &self)?
+            }
+            _ => old_root,
+        };
 
         let mut len = 0_u32;
         for (token, freq) in tokens {
             let bytes = token.as_bytes();
 
-            let mut node_ref = header_ref;
+            let mut node_ref = new_root;
 
             let mut parent: Option<Edge> = None;
             let mut pos = 0;
@@ -1465,7 +1533,7 @@ impl BM25 {
                         if let Some(parent) = parent {
                             self.insert_node(parent, updated_ref)?;
                         } else {
-                            header_ref = updated_ref;
+                            new_root = updated_ref;
                         }
 
                         if node_ref != old_root {
@@ -1508,7 +1576,7 @@ impl BM25 {
                             if let Some(parent) = parent {
                                 self.insert_node(parent, updated_ref)?;
                             } else {
-                                header_ref = updated_ref;
+                                new_root = updated_ref;
                             }
 
                             if node_ref != old_root {
@@ -1520,6 +1588,7 @@ impl BM25 {
                         pos += 1;
                         parent = Some(Edge::new(updated_ref, key));
                     }
+                    NodeKind::Empty => {}
                     _ => unreachable!(),
                 }
             }
@@ -1531,32 +1600,35 @@ impl BM25 {
         }
 
         self.set_doc_length(doc_id, len).await?;
-        self.update_header(header_ref, len)?;
+        self.update_header(new_root, len)?;
 
-        if header_ref != old_root {
+        // Empty nodes are not allocated
+        if new_root != old_root && old_root.kind != NodeKind::Empty {
             self.to_remove.lock().push(old_root);
         }
 
         Ok(())
     }
 
-    fn update_header(&self, term_root: NodeRef, len: u32) -> Result<()> {
-        let mut header = self.header.write();
+    fn update_header(&self, text_root: NodeRef, len: u32) -> Result<()> {
+        {
+            let mut header = self.header.write();
 
-        let doc_count = match header.doc_count.checked_add(1) {
-            Some(count) => count,
-            None => anyhow::bail!("document count overflow"),
-        };
+            let doc_count = match header.doc_count.checked_add(1) {
+                Some(count) => count,
+                None => anyhow::bail!("document count overflow"),
+            };
 
-        let token_count = match header.token_count.checked_add(len) {
-            Some(count) => count,
-            None => anyhow::bail!("token count overflow"),
-        };
+            let token_count = match header.token_count.checked_add(len) {
+                Some(count) => count,
+                None => anyhow::bail!("token count overflow"),
+            };
 
-        header.doc_count = doc_count;
-        header.token_count = token_count;
-        header.term_root = term_root;
+            header.doc_count = doc_count;
+            header.token_count = token_count;
+        }
 
+        self.set_root("text", text_root)?;
         Ok(())
     }
 
@@ -1597,7 +1669,7 @@ impl BM25 {
 
         let mut cursor = wal::read_sequence(&self.io, &args.wal_dir, "cursor").await?;
         let next_id = wal::read_sequence(&self.io, &args.wal_dir, "next_id").await?;
-        let total = usize::try_from(next_id.saturating_sub(cursor))?;
+        let total = (next_id - cursor) as usize;
         let started = Instant::now();
         let mut last_info = Instant::now();
 
@@ -1642,7 +1714,7 @@ impl BM25 {
 
     fn get_term_header(&self, s: &str) -> Result<Option<TermHeader>> {
         let b = s.as_bytes();
-        let mut node_ref = self.header.read().term_root;
+        let mut node_ref = self.get_root("text")?;
 
         let mut pos = 0;
         loop {
@@ -1815,5 +1887,23 @@ impl BM25 {
         tracing::info!(elapsed_micros, query, "Search");
 
         Ok(out)
+    }
+
+    fn get_root(&self, key: &str) -> Result<NodeRef> {
+        let Some(root) = self.header.read().roots.fields.get(key).cloned() else {
+            bail!("Root not found");
+        };
+
+        Ok(root)
+    }
+
+    fn set_root(&self, key: &str, node_ref: NodeRef) -> Result<()> {
+        let mut header = self.header.write();
+        let Some(field) = header.roots.fields.get_mut(key) else {
+            bail!("Root not found");
+        };
+
+        *field = node_ref;
+        Ok(())
     }
 }
