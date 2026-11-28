@@ -107,6 +107,7 @@ enum NodeKind {
     Node256,
     BlockLeaf,
     Inline,
+    Prefix,
 }
 
 #[derive(
@@ -150,33 +151,61 @@ impl NodeRef {
     }
 }
 
+#[derive(Clone, Copy, Default, CheckedBitPattern, NoUninit)]
+#[repr(C)]
+struct Prefix {
+    len: u8,
+    data: [u8; 15],
+    child: NodeRef,
+}
+
+impl Prefix {
+    const CAP: usize = 15;
+
+    fn new(bytes: &[u8], child: NodeRef) -> Self {
+        assert!(bytes.len() <= Self::CAP);
+        let mut data = [0; Self::CAP];
+        data[..bytes.len()].copy_from_slice(bytes);
+
+        Self {
+            len: bytes.len() as u8,
+            data,
+            child,
+        }
+    }
+
+    fn bytes(&self) -> &[u8] {
+        &self.data[..self.len as usize]
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Parent {
+    Root,
+    Inner(Edge),
+    Prefix(NodeRef),
+}
+
+//Terms are UTF-8 words which never contain a NUL byte
+const TERM_SENTINEL: u8 = 0;
+
+fn common_len(a: &[u8], b: &[u8]) -> usize {
+    a.iter().zip(b).take_while(|(x, y)| x == y).count()
+}
+
 #[derive(Clone, Copy, Default)]
 struct Node4 {
     count: u8,
-    prefix: [u8; 7],
-    prefix_len: u8,
     keys: [u8; 4],
     children: [NodeRef; 4],
-    postings: NodeRef,
-    doc_count: u32,
 }
 
 impl Node4 {
-    fn new(
-        count: u8,
-        keys: [u8; 4],
-        children: [NodeRef; 4],
-        postings: NodeRef,
-        doc_count: u32,
-    ) -> Self {
+    fn new(count: u8, keys: [u8; 4], children: [NodeRef; 4]) -> Self {
         Self {
             count,
-            prefix: [0; 7],
-            prefix_len: 0,
             keys,
             children,
-            postings,
-            doc_count,
         }
     }
 
@@ -203,12 +232,8 @@ impl Node4 {
 #[derive(Clone, Copy, Default)]
 struct Node16 {
     count: u8,
-    prefix: [u8; 7],
-    prefix_len: u8,
     keys: [u8; 16],
     children: [NodeRef; 16],
-    postings: NodeRef,
-    doc_count: u32,
 }
 
 impl Node16 {
@@ -223,30 +248,16 @@ impl Node16 {
 
         Self {
             count: node.count,
-            prefix: node.prefix,
-            prefix_len: node.prefix_len,
             keys,
             children,
-            postings: node.postings,
-            doc_count: node.doc_count,
         }
     }
 
-    fn new(
-        count: u8,
-        keys: [u8; 16],
-        children: [NodeRef; 16],
-        postings: NodeRef,
-        doc_count: u32,
-    ) -> Self {
+    fn new(count: u8, keys: [u8; 16], children: [NodeRef; 16]) -> Self {
         Self {
             count,
-            prefix: [0; 7],
-            prefix_len: 0,
             keys,
             children,
-            postings,
-            doc_count,
         }
     }
 
@@ -276,12 +287,8 @@ impl Node16 {
 #[derive(Clone, Copy)]
 struct Node48 {
     count: u8,
-    prefix: [u8; 7],
-    prefix_len: u8,
     keys: [u8; 256],
     children: [NodeRef; 48],
-    postings: NodeRef,
-    doc_count: u32,
 }
 
 impl Node48 {
@@ -298,30 +305,16 @@ impl Node48 {
 
         Self {
             count: node.count,
-            prefix: node.prefix,
-            prefix_len: node.prefix_len,
             keys,
             children,
-            postings: node.postings,
-            doc_count: node.doc_count,
         }
     }
 
-    fn new(
-        count: u8,
-        keys: [u8; 256],
-        children: [NodeRef; 48],
-        postings: NodeRef,
-        doc_count: u32,
-    ) -> Self {
+    fn new(count: u8, keys: [u8; 256], children: [NodeRef; 48]) -> Self {
         Self {
             count,
-            prefix: [0; 7],
-            prefix_len: 0,
             keys,
             children,
-            postings,
-            doc_count,
         }
     }
 
@@ -349,24 +342,14 @@ impl Node48 {
 
 impl Default for Node48 {
     fn default() -> Self {
-        Self::new(
-            0,
-            [u8::MAX; 256],
-            [NodeRef::default(); 48],
-            NodeRef::default(),
-            0,
-        )
+        Self::new(0, [u8::MAX; 256], [NodeRef::default(); 48])
     }
 }
 
 #[derive(Clone, Copy)]
 struct Node256 {
     count: u16,
-    prefix: [u8; 7],
-    prefix_len: u8,
     children: [NodeRef; 256],
-    postings: NodeRef,
-    doc_count: u32,
 }
 
 impl Node256 {
@@ -381,23 +364,12 @@ impl Node256 {
 
         Self {
             count: u16::from(node.count),
-            prefix: node.prefix,
-            prefix_len: node.prefix_len,
             children,
-            postings: node.postings,
-            doc_count: node.doc_count,
         }
     }
 
-    fn new(count: u16, children: [NodeRef; 256], postings: NodeRef, doc_count: u32) -> Self {
-        Self {
-            count,
-            prefix: [0; 7],
-            prefix_len: 0,
-            children,
-            postings,
-            doc_count,
-        }
+    fn new(count: u16, children: [NodeRef; 256]) -> Self {
+        Self { count, children }
     }
 
     #[inline(always)]
@@ -419,7 +391,7 @@ impl Node256 {
 
 impl Default for Node256 {
     fn default() -> Self {
-        Self::new(0, [NodeRef::default(); 256], NodeRef::default(), 0)
+        Self::new(0, [NodeRef::default(); 256])
     }
 }
 
@@ -653,6 +625,7 @@ pub struct BM25 {
     node48: RwLock<Allocator<Node48, 384, 6>>,
     node256: RwLock<Allocator<Node256, 112, 2>>,
     blocks: RwLock<Allocator<BlockLeaf, 48, 1>>,
+    prefixes: RwLock<Allocator<Prefix, 10880, 170>>,
 }
 
 impl BM25 {
@@ -677,6 +650,7 @@ impl BM25 {
             active_readers: AtomicUsize::new(0),
             buf_id: AtomicU32::new(0),
             blocks: RwLock::new(Allocator::new(NodeKind::BlockLeaf)),
+            prefixes: RwLock::new(Allocator::new(NodeKind::Prefix)),
             node4: RwLock::new(Allocator::new(NodeKind::Node4)),
             node16: RwLock::new(Allocator::new(NodeKind::Node16)),
             node48: RwLock::new(Allocator::new(NodeKind::Node48)),
@@ -693,101 +667,6 @@ impl BM25 {
 
     fn _write(&self, _path: &str) -> Result<()> {
         todo!("Save the index")
-    }
-
-    fn get_prefix(&self, node_ref: NodeRef) -> Result<([u8; 7], usize)> {
-        match node_ref.kind {
-            NodeKind::Node4 => {
-                let n4 = self.node4.read();
-                let node = n4.get(node_ref)?;
-                Ok((node.prefix, node.prefix_len as usize))
-            }
-            NodeKind::Node16 => {
-                let nodes = self.node16.read();
-                let node = nodes.get(node_ref)?;
-                Ok((node.prefix, node.prefix_len as usize))
-            }
-            NodeKind::Node48 => {
-                let nodes = self.node48.read();
-                let node = nodes.get(node_ref)?;
-                Ok((node.prefix, node.prefix_len as usize))
-            }
-            NodeKind::Node256 => {
-                let nodes = self.node256.read();
-                let node = nodes.get(node_ref)?;
-                Ok((node.prefix, node.prefix_len as usize))
-            }
-            NodeKind::Empty | NodeKind::BlockLeaf | NodeKind::Inline => {
-                anyhow::bail!("cannot get a prefix from a non-internal node")
-            }
-        }
-    }
-
-    fn get_node_postings(&self, node_ref: NodeRef) -> anyhow::Result<(NodeRef, u32)> {
-        match node_ref.kind {
-            NodeKind::Node4 => {
-                let nodes = self.node4.read();
-                let node = nodes.get(node_ref)?;
-                Ok((node.postings, node.doc_count))
-            }
-            NodeKind::Node16 => {
-                let nodes = self.node16.read();
-                let node = nodes.get(node_ref)?;
-                Ok((node.postings, node.doc_count))
-            }
-            NodeKind::Node48 => {
-                let nodes = self.node48.read();
-                let node = nodes.get(node_ref)?;
-                Ok((node.postings, node.doc_count))
-            }
-            NodeKind::Node256 => {
-                let nodes = self.node256.read();
-                let node = nodes.get(node_ref)?;
-                Ok((node.postings, node.doc_count))
-            }
-            NodeKind::Empty | NodeKind::BlockLeaf | NodeKind::Inline => Ok((NodeRef::default(), 0)),
-        }
-    }
-
-    fn set_postings(
-        &self,
-        node_ref: NodeRef,
-        postings: NodeRef,
-        doc_count: u32,
-    ) -> anyhow::Result<()> {
-        match node_ref.kind {
-            NodeKind::Node4 => {
-                let mut node4 = self.node4.write();
-                let node = node4.get_mut(node_ref)?;
-                node.postings = postings;
-                node.doc_count = doc_count;
-                Ok(())
-            }
-            NodeKind::Node16 => {
-                let mut node16 = self.node16.write();
-                let node = node16.get_mut(node_ref)?;
-                node.postings = postings;
-                node.doc_count = doc_count;
-                Ok(())
-            }
-            NodeKind::Node48 => {
-                let mut node48 = self.node48.write();
-                let node = node48.get_mut(node_ref)?;
-                node.postings = postings;
-                node.doc_count = doc_count;
-                Ok(())
-            }
-            NodeKind::Node256 => {
-                let mut node256 = self.node256.write();
-                let node = node256.get_mut(node_ref)?;
-                node.postings = postings;
-                node.doc_count = doc_count;
-                Ok(())
-            }
-            NodeKind::Empty | NodeKind::BlockLeaf | NodeKind::Inline => {
-                unreachable!()
-            }
-        }
     }
 
     fn child_for(&self, edge: Edge) -> anyhow::Result<Option<NodeRef>> {
@@ -973,8 +852,6 @@ impl BM25 {
         let leaf = *self.blocks.read().get(leaf_ref)?;
 
         let mut partitions = HashMap::new();
-        let mut postings = NodeRef::default();
-        let mut doc_count = 0;
         for index in 0..leaf.count as usize {
             let mut header: TermHeader = self.read_block_header(&leaf, index)?;
             let start = header.offset as usize;
@@ -983,24 +860,22 @@ impl BM25 {
             ensure!(end <= leaf.data.len());
 
             let suffix = &leaf.data[start..end];
-            let Some((&key, suffix)) = suffix.split_first() else {
-                postings = header.postings;
-                doc_count = header.doc_count;
-                continue;
+            let Some((&key, rest)) = suffix.split_first() else {
+                bail!("Cannot split empty suffix");
             };
 
             let child = partitions.entry(key).or_insert_with(BlockLeaf::default);
             let count = child.count as usize;
-            let data_start = child.suffix_start as usize - suffix.len();
-            let data_end = data_start + suffix.len();
+            let data_start = child.suffix_start as usize - rest.len();
+            let data_end = data_start + rest.len();
             let header_len = size_of::<TermHeader>();
 
             ensure!((count + 1) * header_len <= data_start);
 
-            child.data[data_start..data_end].copy_from_slice(suffix);
+            child.data[data_start..data_end].copy_from_slice(rest);
             child.suffix_start = data_start as u16;
             header.offset = data_start as u16;
-            header.len = suffix.len() as u16;
+            header.len = rest.len() as u16;
 
             let header_start = count * header_len;
             let header_end = header_start + header_len;
@@ -1010,25 +885,27 @@ impl BM25 {
             child.count += 1;
         }
 
-        self.branch_from_blocks(partitions, postings, doc_count)
+        self.branch_from_blocks(partitions)
     }
 
-    fn branch_from_blocks(
-        &self,
-        partitions: HashMap<u8, BlockLeaf>,
-        postings: NodeRef,
-        doc_count: u32,
-    ) -> Result<NodeRef> {
+    fn branch_from_blocks(&self, partitions: HashMap<u8, BlockLeaf>) -> Result<NodeRef> {
         let mut children = Vec::with_capacity(partitions.len());
         {
-            let mut terms = self.blocks.write();
+            let mut blocks = self.blocks.write();
             for (key, child) in partitions {
-                let child_ref = terms.add(child, self)?;
+                let child_ref = blocks.add(child, self)?;
                 children.push((key, child_ref));
             }
         }
 
         let count = children.len();
+
+        // A single partition is a prefix
+        if count == 1 {
+            let (key, child_ref) = children[0];
+            return self.make_prefix(&[key], child_ref);
+        }
+
         match count {
             0..=4 => {
                 let mut keys = [0; 4];
@@ -1039,7 +916,7 @@ impl BM25 {
                     child_slots[index] = child_ref;
                 }
 
-                let n4 = Node4::new(count as u8, keys, child_slots, postings, doc_count);
+                let n4 = Node4::new(count as u8, keys, child_slots);
                 self.node4.write().add(n4, self)
             }
             5..=16 => {
@@ -1051,7 +928,7 @@ impl BM25 {
                     child_slots[index] = child_ref;
                 }
 
-                let n16 = Node16::new(count as u8, keys, child_slots, postings, doc_count);
+                let n16 = Node16::new(count as u8, keys, child_slots);
                 self.node16.write().add(n16, self)
             }
             17..=48 => {
@@ -1063,7 +940,7 @@ impl BM25 {
                     child_slots[index] = child_ref;
                 }
 
-                let n48 = Node48::new(count as u8, keys, child_slots, postings, doc_count);
+                let n48 = Node48::new(count as u8, keys, child_slots);
                 self.node48.write().add(n48, self)
             }
             49..=256 => {
@@ -1073,11 +950,86 @@ impl BM25 {
                     child_slots[key as usize] = child_ref;
                 }
 
-                let n256 = Node256::new(count as u16, child_slots, postings, doc_count);
+                let n256 = Node256::new(count as u16, child_slots);
                 self.node256.write().add(n256, self)
             }
             _ => unreachable!(),
         }
+    }
+
+    // Build a prefix chain above `child`
+    fn make_prefix(&self, bytes: &[u8], child: NodeRef) -> Result<NodeRef> {
+        let mut next = child;
+        for chunk in bytes.rchunks(Prefix::CAP) {
+            let prefix = Prefix::new(chunk, next);
+            next = self.prefixes.write().add(prefix, self)?;
+        }
+
+        Ok(next)
+    }
+
+    // Replace the old child with new one, retrurning the root.
+    fn attach(&self, parent: Parent, child: NodeRef, root: NodeRef) -> Result<NodeRef> {
+        match parent {
+            Parent::Root => Ok(child),
+            Parent::Inner(edge) => {
+                self.insert_node(edge, child)?;
+                Ok(root)
+            }
+            Parent::Prefix(prefix_ref) => {
+                if child.kind == NodeKind::Prefix {
+                    let child_prefix = *self.prefixes.read().get(child)?;
+
+                    // Merge consecutive prefixes if possible
+                    let merged = {
+                        let mut prefixes = self.prefixes.write();
+                        let parent_prefix = prefixes.get_mut(prefix_ref)?;
+                        let len = parent_prefix.len as usize;
+                        let total = len + child_prefix.len as usize;
+
+                        if total <= Prefix::CAP {
+                            parent_prefix.data[len..total].copy_from_slice(child_prefix.bytes());
+                            parent_prefix.len = total as u8;
+                            parent_prefix.child = child_prefix.child;
+                            true
+                        } else {
+                            parent_prefix.child = child;
+                            false
+                        }
+                    };
+
+                    if merged {
+                        self.to_remove.lock().push(child);
+                    }
+
+                    return Ok(root);
+                }
+
+                self.prefixes.write().get_mut(prefix_ref)?.child = child;
+                Ok(root)
+            }
+        }
+    }
+
+    fn split_prefix(
+        &self,
+        prefix_ref: NodeRef,
+        new_byte: u8,
+        shared_len: usize,
+    ) -> Result<NodeRef> {
+        let prefix = *self.prefixes.read().get(prefix_ref)?;
+        let bytes = prefix.bytes();
+
+        let old_byte = bytes[shared_len];
+        let old_tail = self.make_prefix(&bytes[shared_len + 1..], prefix.child)?;
+
+        let mut branch = self.node4.write().add(Node4::default(), self)?;
+        branch = self.insert_child(Edge::new(branch, old_byte), old_tail)?;
+
+        let new_leaf = self.blocks.write().add(BlockLeaf::default(), self)?;
+        branch = self.insert_child(Edge::new(branch, new_byte), new_leaf)?;
+
+        self.make_prefix(&bytes[..shared_len], branch)
     }
 
     fn read_block_header<T: CheckedBitPattern>(&self, leaf: &BlockLeaf, index: usize) -> Result<T> {
@@ -1219,54 +1171,62 @@ impl BM25 {
         &self,
         root: NodeRef,
         bytes: &[u8],
-    ) -> Result<(NodeRef, Option<Edge>, NodeRef, usize)> {
-        ensure!(
-            root.kind != NodeKind::Inline,
-            "cannot walk an inlined posting"
-        );
+    ) -> Result<(NodeRef, Parent, NodeRef, usize)> {
+        ensure!(root.kind != NodeKind::Inline, "cannot walk an inline node");
 
-        let mut updated_root = root;
-        let mut node_ref = root;
-        let mut parent: Option<Edge> = None;
-
-        if node_ref.kind == NodeKind::Empty {
-            node_ref = self.blocks.write().add(BlockLeaf::default(), self)?;
-            updated_root = node_ref;
+        let mut root = root;
+        if root.kind == NodeKind::Empty {
+            root = self.blocks.write().add(BlockLeaf::default(), self)?;
         }
 
-        // Value trees never have compressed prefixes: nodes are only created by
-        // branch_from_blocks (prefix_len 0) and grown from those.
-        let mut byte_pos = 0;
-        while node_ref.kind != NodeKind::BlockLeaf {
-            debug_assert_eq!(
-                self.get_prefix(node_ref)?.1,
-                0,
-                "value tree node has a prefix"
-            );
+        // A prefix split rewrites the path above the leaf, so restart the walk
+        // from the root rather than reconcile a half-consumed key in place.
+        'restart: loop {
+            let mut node_ref = root;
+            let mut parent = Parent::Root;
+            let mut byte_pos = 0;
 
-            let key = *bytes
-                .get(byte_pos)
-                .ok_or_else(|| anyhow::anyhow!("value path exceeds key length"))?;
+            loop {
+                match node_ref.kind {
+                    NodeKind::BlockLeaf => return Ok((root, parent, node_ref, byte_pos)),
+                    NodeKind::Prefix => {
+                        let prefix = *self.prefixes.read().get(node_ref)?;
+                        let rest = &bytes[byte_pos..];
+                        let shared = common_len(prefix.bytes(), rest);
 
-            let (updated_ref, child_ref, _) =
-                self.child_or_create(Edge::new(node_ref, key), NodeKind::BlockLeaf)?;
+                        if shared == prefix.len as usize {
+                            parent = Parent::Prefix(node_ref);
+                            node_ref = prefix.child;
+                            byte_pos += shared;
+                        } else {
+                            let replacement = self.split_prefix(node_ref, rest[shared], shared)?;
+                            root = self.attach(parent, replacement, root)?;
+                            self.to_remove.lock().push(node_ref);
 
-            if updated_ref != node_ref {
-                if let Some(edge) = parent {
-                    self.insert_node(edge, updated_ref)?;
-                } else {
-                    updated_root = updated_ref;
+                            continue 'restart;
+                        }
+                    }
+                    NodeKind::Node4 | NodeKind::Node16 | NodeKind::Node48 | NodeKind::Node256 => {
+                        let key = bytes[byte_pos];
+
+                        let (updated_ref, child_ref, _) =
+                            self.child_or_create(Edge::new(node_ref, key), NodeKind::BlockLeaf)?;
+
+                        if updated_ref != node_ref {
+                            root = self.attach(parent, updated_ref, root)?;
+                            self.to_remove.lock().push(node_ref);
+                        }
+
+                        parent = Parent::Inner(Edge::new(updated_ref, key));
+                        node_ref = child_ref;
+                        byte_pos += 1;
+                    }
+                    NodeKind::Empty | NodeKind::Inline => {
+                        bail!("unexpected node in value tree walk")
+                    }
                 }
-
-                self.to_remove.lock().push(node_ref);
             }
-
-            parent = Some(Edge::new(updated_ref, key));
-            node_ref = child_ref;
-            byte_pos += 1;
         }
-
-        Ok((updated_root, parent, node_ref, byte_pos))
     }
 
     fn set_value(&self, root: NodeRef, bytes: &[u8], value: FieldValue) -> Result<NodeRef> {
@@ -1293,12 +1253,7 @@ impl BM25 {
 
             // The block is full: split it and walk again
             let branch_ref = self.split_value_block::<H>(leaf_ref)?;
-            if let Some(edge) = parent {
-                self.insert_node(edge, branch_ref)?;
-            } else {
-                root = branch_ref;
-            }
-
+            root = self.attach(parent, branch_ref, root)?;
             self.to_remove.lock().push(leaf_ref);
         }
     }
@@ -1383,7 +1338,7 @@ impl BM25 {
             child.count += 1;
         }
 
-        self.branch_from_blocks(partitions, NodeRef::default(), 0)
+        self.branch_from_blocks(partitions)
     }
 
     // A term's first posting is inlined into its postings root (`NodeKind::Inline`)
@@ -1479,58 +1434,67 @@ impl BM25 {
 
         let mut len = 0_u32;
         for (token, freq) in tokens {
-            let bytes = token.as_bytes();
+            let mut key = token.into_bytes();
+            key.push(TERM_SENTINEL);
+            let bytes = key.as_slice();
 
             let mut node_ref = new_root;
-
-            let mut parent: Option<Edge> = None;
+            let mut parent = Parent::Root;
             let mut pos = 0;
             loop {
                 match node_ref.kind {
                     NodeKind::BlockLeaf => {
                         let suffix = &bytes[pos..];
                         if suffix.len() <= u8::MAX as usize {
-                            if self
+                            let updated = self
                                 .update_term_leaf(node_ref, suffix, doc_id, freq)
-                                .await?
-                            {
+                                .await?;
+
+                            if updated {
                                 break;
                             }
                         }
 
                         let updated_ref = self.split_block_leaf(node_ref)?;
-                        if let Some(parent) = parent {
-                            self.insert_node(parent, updated_ref)?;
-                        } else {
-                            new_root = updated_ref;
-                        }
+                        new_root = self.attach(parent, updated_ref, new_root)?;
 
                         if node_ref != old_root {
                             self.to_remove.lock().push(node_ref);
                         }
 
-                        node_ref = updated_ref;
+                        let path_changed = updated_ref.kind == NodeKind::Prefix;
+                        if path_changed {
+                            node_ref = new_root;
+                            parent = Parent::Root;
+                            pos = 0;
+                        } else {
+                            node_ref = updated_ref;
+                        }
+                    }
+                    NodeKind::Prefix => {
+                        let prefix = *self.prefixes.read().get(node_ref)?;
+                        let rest = &bytes[pos..];
+                        let shared = common_len(prefix.bytes(), rest);
+
+                        if shared == prefix.len as usize {
+                            parent = Parent::Prefix(node_ref);
+                            node_ref = prefix.child;
+                            pos += shared;
+                        } else {
+                            let replacement = self.split_prefix(node_ref, rest[shared], shared)?;
+                            new_root = self.attach(parent, replacement, new_root)?;
+
+                            if node_ref != old_root {
+                                self.to_remove.lock().push(node_ref);
+                            }
+
+                            // The path above the leaf changed; restart the walk.
+                            node_ref = new_root;
+                            parent = Parent::Root;
+                            pos = 0;
+                        }
                     }
                     NodeKind::Node4 | NodeKind::Node16 | NodeKind::Node48 | NodeKind::Node256 => {
-                        let Some(&key) = bytes.get(pos) else {
-                            let (old_postings, doc_count) = self.get_node_postings(node_ref)?;
-
-                            let postings = if old_postings.kind == NodeKind::Empty {
-                                self.create_postings(doc_id, freq).await?
-                            } else {
-                                self.update_postings(old_postings, doc_id, freq).await?
-                            };
-
-                            let doc_count = match doc_count.checked_add(1) {
-                                Some(count) => count,
-                                None => anyhow::bail!("term document count overflow"),
-                            };
-
-                            self.set_postings(node_ref, postings, doc_count)?;
-
-                            break;
-                        };
-
                         let child_bytes = bytes.len() - (pos + 1);
                         let child_kind = if child_bytes > u8::MAX as usize {
                             NodeKind::Node4
@@ -1538,15 +1502,13 @@ impl BM25 {
                             NodeKind::BlockLeaf
                         };
 
+                        let key = bytes[pos];
+
                         let (updated_ref, child_ref, _) =
                             self.child_or_create(Edge::new(node_ref, key), child_kind)?;
 
                         if updated_ref != node_ref {
-                            if let Some(parent) = parent {
-                                self.insert_node(parent, updated_ref)?;
-                            } else {
-                                new_root = updated_ref;
-                            }
+                            new_root = self.attach(parent, updated_ref, new_root)?;
 
                             if node_ref != old_root {
                                 self.to_remove.lock().push(node_ref);
@@ -1555,9 +1517,9 @@ impl BM25 {
 
                         node_ref = child_ref;
                         pos += 1;
-                        parent = Some(Edge::new(updated_ref, key));
+                        parent = Parent::Inner(Edge::new(updated_ref, key));
                     }
-                    NodeKind::Empty => {}
+                    NodeKind::Empty => anyhow::bail!("empty node in the term tree"),
                     NodeKind::Inline => anyhow::bail!("inlined posting in the term tree"),
                 }
             }
@@ -1623,6 +1585,7 @@ impl BM25 {
                 NodeKind::Node48 => self.node48.write().remove(node_ref)?,
                 NodeKind::Node256 => self.node256.write().remove(node_ref)?,
                 NodeKind::BlockLeaf => self.blocks.write().remove(node_ref)?,
+                NodeKind::Prefix => self.prefixes.write().remove(node_ref)?,
                 NodeKind::Empty => anyhow::bail!("cannot remove an empty node"),
                 NodeKind::Inline => anyhow::bail!("cannot remove an inlined posting"),
             }
@@ -1682,7 +1645,9 @@ impl BM25 {
     }
 
     fn get_term_header(&self, s: &str) -> Result<Option<TermHeader>> {
-        let b = s.as_bytes();
+        let mut key = s.as_bytes().to_vec();
+        key.push(TERM_SENTINEL);
+        let b = key.as_slice();
         let mut node_ref = self.get_root("text")?;
 
         let mut pos = 0;
@@ -1694,41 +1659,42 @@ impl BM25 {
 
                     for i in 0..leaf.count as usize {
                         let header: TermHeader = self.read_block_header(leaf, i)?;
-                        let start = header.offset as usize;
-                        let end = start + header.len as usize;
+                        let suffix = leaf.suffix(header.offset, header.len as usize);
 
-                        ensure!(end <= leaf.data.len());
-
-                        let suffix = &leaf.data[start..end];
-                        if *suffix == b[pos..] {
+                        if suffix == &b[pos..] {
                             return Ok(Some(header));
                         }
                     }
 
-                    unreachable!()
+                    return Ok(None);
+                }
+                NodeKind::Prefix => {
+                    let prefix = *self.prefixes.read().get(node_ref)?;
+                    let plen = prefix.len as usize;
+
+                    if b.len() - pos < plen || &b[pos..pos + plen] != prefix.bytes() {
+                        return Ok(None);
+                    }
+
+                    pos += plen;
+                    node_ref = prefix.child;
                 }
                 NodeKind::Node4 | NodeKind::Node16 | NodeKind::Node48 | NodeKind::Node256 => {
-                    let (prefix, prefix_len) = self.get_prefix(node_ref)?;
+                    let Some(&key) = b.get(pos) else {
+                        return Ok(None);
+                    };
 
-                    if b[pos..].starts_with(&prefix) {
-                        pos += prefix_len;
-                    }
-
-                    let to_child = Edge::new(node_ref, b[pos]);
-
-                    match self.child_for(to_child) {
-                        Ok(Some(child_ref)) => {
+                    match self.child_for(Edge::new(node_ref, key))? {
+                        Some(child_ref) => {
                             node_ref = child_ref;
-                            pos += 1
+                            pos += 1;
                         }
-                        _ => break,
+                        None => return Ok(None),
                     }
                 }
-                _ => unreachable!(),
+                _ => return Ok(None),
             }
         }
-
-        Ok(None)
     }
 
     fn idf(&self, token_doc_count: u32) -> f32 {
@@ -1743,16 +1709,6 @@ impl BM25 {
         path: [u8; 8],
         pos: usize,
     ) -> Result<()> {
-        let prefix_path = |prefix: [u8; 7], prefix_len: u8| -> [u8; 8] {
-            let len = prefix_len as usize;
-            let src = &prefix[0..len];
-
-            let mut dest = path;
-            dest[pos..pos + len].copy_from_slice(&src);
-
-            dest
-        };
-
         match node_ref.kind {
             NodeKind::Inline => {
                 ensure!(pos == 0, "inlined posting below a postings root");
@@ -1774,62 +1730,58 @@ impl BM25 {
                     freqs.push((u64::from_be_bytes(key), header.value));
                 }
             }
+            NodeKind::Prefix => {
+                let prefix = *self.prefixes.read().get(node_ref)?;
+                let plen = prefix.len as usize;
+
+                let mut child_path = path;
+                child_path[pos..pos + plen].copy_from_slice(prefix.bytes());
+                self.tf(freqs, prefix.child, child_path, pos + plen)?;
+            }
             NodeKind::Node4 => {
                 let node = *self.node4.read().get(node_ref)?;
-                let prefix_path = prefix_path(node.prefix, node.prefix_len);
-                let prefix_pos = pos + node.prefix_len as usize;
 
                 for i in 0..node.count as usize {
-                    let mut child_path = prefix_path;
-                    child_path[prefix_pos] = node.keys[i];
-
-                    let child_pos = prefix_pos + 1;
-                    self.tf(freqs, node.children[i], child_path, child_pos)?;
+                    let mut child_path = path;
+                    child_path[pos] = node.keys[i];
+                    self.tf(freqs, node.children[i], child_path, pos + 1)?;
                 }
             }
             NodeKind::Node16 => {
                 let node = *self.node16.read().get(node_ref)?;
-                let prefix_path = prefix_path(node.prefix, node.prefix_len);
-                let prefix_pos = pos + node.prefix_len as usize;
 
                 for i in 0..node.count as usize {
-                    let mut child_path = prefix_path;
-                    child_path[prefix_pos] = node.keys[i];
-
-                    let child_pos = prefix_pos + 1;
-                    self.tf(freqs, node.children[i], child_path, child_pos)?;
+                    let mut child_path = path;
+                    child_path[pos] = node.keys[i];
+                    self.tf(freqs, node.children[i], child_path, pos + 1)?;
                 }
             }
             NodeKind::Node48 => {
                 let node = *self.node48.read().get(node_ref)?;
-                let prefix_path = prefix_path(node.prefix, node.prefix_len);
-                let prefix_pos = pos + node.prefix_len as usize;
 
                 for key in 0..256 {
                     let child_index = node.keys[key];
 
                     if child_index != u8::MAX {
-                        let mut child_path = prefix_path;
-                        child_path[prefix_pos] = key as u8;
-
-                        let child_ref = node.children[child_index as usize];
-                        let child_pos = prefix_pos + 1;
-                        self.tf(freqs, child_ref, child_path, child_pos)?;
+                        let mut child_path = path;
+                        child_path[pos] = key as u8;
+                        self.tf(
+                            freqs,
+                            node.children[child_index as usize],
+                            child_path,
+                            pos + 1,
+                        )?;
                     }
                 }
             }
             NodeKind::Node256 => {
                 let node = *self.node256.read().get(node_ref)?;
-                let prefix_path = prefix_path(node.prefix, node.prefix_len);
-                let prefix_pos = pos + node.prefix_len as usize;
 
                 for (key, child_ref) in node.children.iter().copied().enumerate() {
                     if child_ref.kind != NodeKind::Empty {
-                        let mut child_path = prefix_path;
-                        child_path[prefix_pos] = key as u8;
-
-                        let child_pos = prefix_pos + 1;
-                        self.tf(freqs, child_ref, child_path, child_pos)?;
+                        let mut child_path = path;
+                        child_path[pos] = key as u8;
+                        self.tf(freqs, child_ref, child_path, pos + 1)?;
                     }
                 }
             }
