@@ -56,10 +56,38 @@ impl BlockHeader for IntegerHeader {
 #[derive(Clone, Copy, Debug, CheckedBitPattern, NoUninit)]
 #[repr(C)]
 struct TermHeader {
-    doc_count: u32,
-    postings: NodeRef,
+    info: NodeRef,
     offset: u16,
     len: u16,
+}
+
+impl BlockHeader for TermHeader {
+    type Value = NodeRef;
+
+    fn new(info: NodeRef, offset: u16, len: u16) -> Self {
+        Self { info, offset, len }
+    }
+
+    fn offset(&self) -> u16 {
+        self.offset
+    }
+
+    fn len(&self) -> u16 {
+        self.len
+    }
+
+    fn set_suffix(&mut self, offset: u16, len: u16) {
+        self.offset = offset;
+        self.len = len;
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, CheckedBitPattern, NoUninit)]
+#[repr(C)]
+struct TermInfo {
+    doc_count: u32,
+    total_freq: u32,
+    postings: NodeRef,
 }
 
 #[derive(Clone, Copy)]
@@ -108,6 +136,7 @@ enum NodeKind {
     BlockLeaf,
     Inline,
     Prefix,
+    TermInfo,
 }
 
 #[derive(
@@ -137,17 +166,21 @@ impl NodeRef {
         Self { buf_id, kind, slot }
     }
 
-    fn inline(doc_id: u64, freq: u32) -> Option<Self> {
+    fn inline(doc_id: u64) -> Option<Self> {
+        let buf_id = u32::try_from(doc_id).ok()?;
+
         Some(Self {
-            buf_id: u32::try_from(doc_id).ok()?,
-            slot: u16::try_from(freq).ok()?,
+            buf_id,
+            slot: 0, // Can be used for 48 bit doc_id
             kind: NodeKind::Inline,
         })
     }
 
-    // The (doc id, freq) of an inlined posting
-    fn inlined(&self) -> Option<(u64, u32)> {
-        (self.kind == NodeKind::Inline).then(|| (u64::from(self.buf_id), u32::from(self.slot)))
+    fn get_inline(&self) -> Option<u64> {
+        match self.kind {
+            NodeKind::Inline => Some(self.buf_id as u64),
+            _ => None,
+        }
     }
 }
 
@@ -626,6 +659,7 @@ pub struct BM25 {
     node256: RwLock<Allocator<Node256, 112, 2>>,
     blocks: RwLock<Allocator<BlockLeaf, 48, 1>>,
     prefixes: RwLock<Allocator<Prefix, 10880, 170>>,
+    term_infos: RwLock<Allocator<TermInfo, 16384, 256>>,
 }
 
 impl BM25 {
@@ -655,6 +689,7 @@ impl BM25 {
             node16: RwLock::new(Allocator::new(NodeKind::Node16)),
             node48: RwLock::new(Allocator::new(NodeKind::Node48)),
             node256: RwLock::new(Allocator::new(NodeKind::Node256)),
+            term_infos: RwLock::new(Allocator::new(NodeKind::TermInfo)),
         };
 
         Ok(bm25)
@@ -846,48 +881,6 @@ impl BM25 {
         Ok(grown_ref)
     }
 
-    fn split_block_leaf(&self, leaf_ref: NodeRef) -> Result<NodeRef> {
-        ensure!(leaf_ref.kind == NodeKind::BlockLeaf);
-
-        let leaf = *self.blocks.read().get(leaf_ref)?;
-
-        let mut partitions = HashMap::new();
-        for index in 0..leaf.count as usize {
-            let mut header: TermHeader = self.read_block_header(&leaf, index)?;
-            let start = header.offset as usize;
-            let end = start + header.len as usize;
-
-            ensure!(end <= leaf.data.len());
-
-            let suffix = &leaf.data[start..end];
-            let Some((&key, rest)) = suffix.split_first() else {
-                bail!("Cannot split empty suffix");
-            };
-
-            let child = partitions.entry(key).or_insert_with(BlockLeaf::default);
-            let count = child.count as usize;
-            let data_start = child.suffix_start as usize - rest.len();
-            let data_end = data_start + rest.len();
-            let header_len = size_of::<TermHeader>();
-
-            ensure!((count + 1) * header_len <= data_start);
-
-            child.data[data_start..data_end].copy_from_slice(rest);
-            child.suffix_start = data_start as u16;
-            header.offset = data_start as u16;
-            header.len = rest.len() as u16;
-
-            let header_start = count * header_len;
-            let header_end = header_start + header_len;
-            let header_b = bytes_of(&header);
-
-            child.data[header_start..header_end].copy_from_slice(header_b);
-            child.count += 1;
-        }
-
-        self.branch_from_blocks(partitions)
-    }
-
     fn branch_from_blocks(&self, partitions: HashMap<u8, BlockLeaf>) -> Result<NodeRef> {
         let mut children = Vec::with_capacity(partitions.len());
         {
@@ -1045,7 +1038,7 @@ impl BM25 {
         }
     }
 
-    async fn update_term_leaf(
+    async fn update_term_info(
         &self,
         leaf_ref: NodeRef,
         suffix: &[u8],
@@ -1054,37 +1047,30 @@ impl BM25 {
     ) -> Result<bool> {
         ensure!(suffix.len() <= u8::MAX as usize);
 
-        let header_len = size_of::<TermHeader>();
-        let (term, insert_at) = {
-            let terms = self.blocks.read();
-            self.find_term(terms.get(leaf_ref)?, suffix)?
+        let (existing_term, insert_at) = {
+            let blocks = self.blocks.read();
+            self.find_term(blocks.get(leaf_ref)?, suffix)?
         };
 
-        if let Some((index, mut header)) = term {
-            let old_postings = header.postings;
-            let postings = self.update_postings(old_postings, doc_id, freq).await?;
-            header.postings = postings;
+        let info_ref = match existing_term {
+            Some((_, header)) => header.info,
+            None => match self.insert_term(leaf_ref, suffix, insert_at)? {
+                Some(info_ref) => info_ref,
+                None => return Ok(false),
+            },
+        };
 
-            header.doc_count = match header.doc_count.checked_add(1) {
-                Some(doc_count) => doc_count,
-                None => anyhow::bail!("term document count overflow"),
-            };
+        let info = *self.term_infos.read().get(info_ref)?;
+        let postings = self.update_postings(info, doc_id, freq).await?;
 
-            {
-                let mut terms = self.blocks.write();
-                let leaf = terms.get_mut(leaf_ref)?;
+        let mut term_infos = self.term_infos.write();
+        *term_infos.get_mut(info_ref)? = TermInfo {
+            doc_count: info.doc_count + 1,
+            total_freq: info.total_freq + freq,
+            postings,
+        };
 
-                let header_start = index * header_len;
-                let header_end = header_start + header_len;
-                let header_b = bytes_of(&header);
-                leaf.data[header_start..header_end].copy_from_slice(header_b);
-            }
-
-            return Ok(true);
-        }
-
-        self.insert_term(leaf_ref, suffix, insert_at, doc_id, freq)
-            .await
+        Ok(true)
     }
 
     fn find_term(
@@ -1111,45 +1097,30 @@ impl BM25 {
         Ok((None, insert_at))
     }
 
-    async fn create_postings(&self, doc_id: u64, freq: u32) -> Result<NodeRef> {
-        let node = NodeRef::default();
-        self.update_postings(node, doc_id, freq).await
-    }
-
-    async fn insert_term(
+    // Returns the new term's info ref, or `None` when the leaf is full.
+    fn insert_term(
         &self,
         leaf_ref: NodeRef,
         suffix: &[u8],
         insert_at: usize,
-        doc_id: u64,
-        freq: u32,
-    ) -> Result<bool> {
+    ) -> Result<Option<NodeRef>> {
         let header_len = size_of::<TermHeader>();
         let leaf = *self.blocks.read().get(leaf_ref)?;
 
         let count = leaf.count as usize;
         if leaf.count == u16::MAX {
-            return Ok(false);
+            return Ok(None);
         }
 
         let suffix_end = leaf.suffix_start as usize;
-        let Some(suffix_start) = suffix_end.checked_sub(suffix.len()) else {
-            return Ok(false);
-        };
-
+        let suffix_start = suffix_end - suffix.len();
         let headers_end = (count + 1) * header_len;
         if headers_end > suffix_start {
-            return Ok(false);
+            return Ok(None);
         }
 
-        let postings = self.create_postings(doc_id, freq).await?;
-
-        let header = TermHeader {
-            offset: suffix_start as u16,
-            doc_count: 1,
-            postings,
-            len: suffix.len() as u16,
-        };
+        let info = self.term_infos.write().add(TermInfo::default(), self)?;
+        let header = TermHeader::new(info, suffix_start as u16, suffix.len() as u16);
 
         let mut terms = self.blocks.write();
         let leaf = terms.get_mut(leaf_ref)?;
@@ -1164,7 +1135,7 @@ impl BM25 {
         leaf.data[header_start..header_end].copy_from_slice(bytes_of(&header));
         leaf.count += 1;
 
-        Ok(true)
+        Ok(Some(info))
     }
 
     fn leaf_or_create(
@@ -1221,8 +1192,8 @@ impl BM25 {
                         node_ref = child_ref;
                         byte_pos += 1;
                     }
-                    NodeKind::Empty | NodeKind::Inline => {
-                        bail!("unexpected node in value tree walk")
+                    NodeKind::Empty | NodeKind::Inline | NodeKind::TermInfo => {
+                        bail!("unexpected node kind in tree")
                     }
                 }
             }
@@ -1252,7 +1223,7 @@ impl BM25 {
             }
 
             // The block is full: split it and walk again
-            let branch_ref = self.split_value_block::<H>(leaf_ref)?;
+            let branch_ref = self.split_leaf::<H>(leaf_ref)?;
             root = self.attach(parent, branch_ref, root)?;
             self.to_remove.lock().push(leaf_ref);
         }
@@ -1309,7 +1280,7 @@ impl BM25 {
         Ok(true)
     }
 
-    fn split_value_block<H: BlockHeader>(&self, leaf_ref: NodeRef) -> Result<NodeRef> {
+    fn split_leaf<H: BlockHeader>(&self, leaf_ref: NodeRef) -> Result<NodeRef> {
         ensure!(leaf_ref.kind == NodeKind::BlockLeaf);
 
         let header_len = size_of::<H>();
@@ -1319,7 +1290,7 @@ impl BM25 {
         for index in 0..leaf.count as usize {
             let mut header: H = self.read_block_header(&leaf, index)?;
             let (&key, rest) = leaf
-                .suffix(header.offset(), usize::from(header.len()))
+                .suffix(header.offset(), header.len() as usize)
                 .split_first()
                 .ok_or_else(|| anyhow::anyhow!("full value block has no suffix to split"))?;
 
@@ -1354,23 +1325,21 @@ impl BM25 {
     // hold (last byte, freq) pairs, so a 2-15 posting term costs tens of bytes
     // instead of 4 KB. They only pay off below inner nodes, so a small term's
     // root would still need full 8-byte doc ids (or 4-byte ones once ids are u32).
-    async fn update_postings(&self, root: NodeRef, doc_id: u64, freq: u32) -> Result<NodeRef> {
-        let root = match root.inlined() {
-            // The same doc again: replace its posting
-            Some((inline_id, _)) if inline_id == doc_id => NodeRef::default(),
-            // A second doc: move the inlined posting into a tree first
-            Some((inline_id, inline_freq)) => self.set_value(
+    async fn update_postings(&self, info: TermInfo, doc_id: u64, freq: u32) -> Result<NodeRef> {
+        let root = match info.postings.get_inline() {
+            Some(inline_id) if inline_id == doc_id => NodeRef::default(),
+            Some(inline_id) => self.set_value(
                 NodeRef::default(),
                 &inline_id.to_be_bytes(),
-                FieldValue::Int(inline_freq),
+                FieldValue::Int(info.total_freq),
             )?,
-            None => root,
+            None => info.postings,
         };
 
-        if root.kind == NodeKind::Empty
-            && let Some(inline) = NodeRef::inline(doc_id, freq)
-        {
-            return Ok(inline);
+        if root.kind == NodeKind::Empty {
+            if let Some(inline_ref) = NodeRef::inline(doc_id) {
+                return Ok(inline_ref);
+            }
         }
 
         self.set_value(root, &doc_id.to_be_bytes(), FieldValue::Int(freq))
@@ -1447,7 +1416,7 @@ impl BM25 {
                         let suffix = &bytes[pos..];
                         if suffix.len() <= u8::MAX as usize {
                             let updated = self
-                                .update_term_leaf(node_ref, suffix, doc_id, freq)
+                                .update_term_info(node_ref, suffix, doc_id, freq)
                                 .await?;
 
                             if updated {
@@ -1455,7 +1424,7 @@ impl BM25 {
                             }
                         }
 
-                        let updated_ref = self.split_block_leaf(node_ref)?;
+                        let updated_ref = self.split_leaf::<TermHeader>(node_ref)?;
                         new_root = self.attach(parent, updated_ref, new_root)?;
 
                         if node_ref != old_root {
@@ -1521,6 +1490,7 @@ impl BM25 {
                     }
                     NodeKind::Empty => anyhow::bail!("empty node in the term tree"),
                     NodeKind::Inline => anyhow::bail!("inlined posting in the term tree"),
+                    NodeKind::TermInfo => anyhow::bail!("term info in the term tree"),
                 }
             }
 
@@ -1586,6 +1556,7 @@ impl BM25 {
                 NodeKind::Node256 => self.node256.write().remove(node_ref)?,
                 NodeKind::BlockLeaf => self.blocks.write().remove(node_ref)?,
                 NodeKind::Prefix => self.prefixes.write().remove(node_ref)?,
+                NodeKind::TermInfo => self.term_infos.write().remove(node_ref)?,
                 NodeKind::Empty => anyhow::bail!("cannot remove an empty node"),
                 NodeKind::Inline => anyhow::bail!("cannot remove an inlined posting"),
             }
@@ -1642,6 +1613,14 @@ impl BM25 {
         self.remove_nodes().await?;
 
         Ok(())
+    }
+
+    fn get_term_info(&self, term: &str) -> Result<Option<TermInfo>> {
+        let Some(header) = self.get_term_header(term)? else {
+            return Ok(None);
+        };
+
+        Ok(Some(*self.term_infos.read().get(header.info)?))
     }
 
     fn get_term_header(&self, s: &str) -> Result<Option<TermHeader>> {
@@ -1710,11 +1689,7 @@ impl BM25 {
         pos: usize,
     ) -> Result<()> {
         match node_ref.kind {
-            NodeKind::Inline => {
-                ensure!(pos == 0, "inlined posting below a postings root");
-
-                freqs.extend(node_ref.inlined());
-            }
+            NodeKind::Inline => bail!("inlined posting below a postings root"),
             NodeKind::BlockLeaf => {
                 let blocks = self.blocks.read();
                 let leaf = blocks.get(node_ref)?;
@@ -1797,14 +1772,17 @@ impl BM25 {
 
         let mut out = HashMap::new();
         for (token, _) in tokens {
-            let Some(header) = self.get_term_header(&token)? else {
+            let Some(info) = self.get_term_info(&token)? else {
                 continue;
             };
 
             let mut tfs = vec![];
-            self.tf(&mut tfs, header.postings, [0u8; 8], 0)?;
+            match info.postings.get_inline() {
+                Some(doc_id) => tfs.push((doc_id, info.total_freq)),
+                None => self.tf(&mut tfs, info.postings, [0u8; 8], 0)?,
+            }
 
-            let idf = self.idf(header.doc_count);
+            let idf = self.idf(info.doc_count);
             for (doc_id, tf) in tfs {
                 let tf_idf = tf as f32 * idf;
                 *out.entry(doc_id).or_insert(0.0) += tf_idf;
