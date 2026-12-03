@@ -3,6 +3,7 @@ use anyhow::{Result, bail, ensure};
 use bytemuck::{CheckedBitPattern, NoUninit, bytes_of, checked::try_pod_read_unaligned};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
+use smallvec::SmallVec;
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, HashMap},
@@ -28,6 +29,7 @@ trait BlockHeader: CheckedBitPattern + NoUninit {
 
     fn new(value: Self::Value, offset: u16, len: u16) -> Self;
     fn offset(&self) -> u16;
+    fn set_offset(&mut self, offset: u16);
     fn len(&self) -> u16;
     fn set_suffix(&mut self, offset: u16, len: u16);
 }
@@ -50,6 +52,10 @@ impl BlockHeader for IntegerHeader {
     fn set_suffix(&mut self, offset: u16, len: u16) {
         self.offset = offset;
         self.len = len;
+    }
+
+    fn set_offset(&mut self, offset: u16) {
+        self.offset = offset;
     }
 }
 
@@ -80,6 +86,10 @@ impl BlockHeader for TermHeader {
         self.offset = offset;
         self.len = len;
     }
+
+    fn set_offset(&mut self, offset: u16) {
+        self.offset = offset;
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, CheckedBitPattern, NoUninit)]
@@ -91,23 +101,17 @@ struct TermInfo {
 }
 
 #[derive(Clone, Copy)]
-struct BlockLeaf {
+struct BlockLeaf<D: ?Sized> {
     count: u16,
     suffix_start: u16,
     // Headers grow from the start of `data` and
     // suffixes which complete lookups from the back
-    data: [u8; 4092],
+    data: D,
 }
 
-impl BlockLeaf {
-    fn new(count: u16, suffix_start: u16, data: [u8; 4092]) -> Self {
-        Self {
-            count,
-            suffix_start,
-            data,
-        }
-    }
+type UnsizedLeaf = BlockLeaf<[u8]>;
 
+impl UnsizedLeaf {
     fn suffix(&self, offset: u16, len: usize) -> &[u8] {
         assert!(offset >= self.suffix_start);
         let start = usize::from(offset);
@@ -115,16 +119,76 @@ impl BlockLeaf {
     }
 }
 
-impl Default for BlockLeaf {
-    fn default() -> Self {
-        Self::new(0, 4092, [0; 4092])
+fn read_block_header<T: CheckedBitPattern>(leaf: &UnsizedLeaf, index: usize) -> Result<T> {
+    ensure!(index < leaf.count as usize,);
+
+    let header_len = size_of::<T>();
+    let start = index * header_len;
+    let end = start + header_len;
+
+    match try_pod_read_unaligned(&leaf.data[start..end]) {
+        Ok(header) => Ok(header),
+        Err(error) => anyhow::bail!("invalid block header: {error:?}"),
     }
 }
+
+type SizedLeaf<const CAP: usize> = BlockLeaf<[u8; CAP]>;
+
+impl<const CAP: usize> SizedLeaf<CAP> {
+    const CAP_U16: u16 = {
+        assert!(CAP <= u16::MAX as usize);
+        CAP as u16
+    };
+
+    fn new(count: u16, suffix_start: u16) -> Self {
+        Self {
+            count,
+            suffix_start,
+            data: [0; CAP],
+        }
+    }
+
+    fn empty() -> Self {
+        Self::new(0, Self::CAP_U16)
+    }
+
+    fn grow_from<H: BlockHeader, const SRC: usize>(source: &SizedLeaf<SRC>) -> Result<Self> {
+        ensure!(CAP > SRC);
+        let growth = (CAP - SRC) as u16;
+        let mut grown = Self::new(source.count, source.suffix_start + growth);
+
+        for index in 0..source.count as usize {
+            let mut header: H = read_block_header(source, index)?;
+            header.set_offset(header.offset() + growth);
+
+            let header_size = size_of::<H>();
+            let header_start = index * header_size;
+            let header_range = header_start..header_start + header_size;
+            grown.data[header_range].copy_from_slice(bytes_of(&header))
+        }
+
+        let suffix_src = source.suffix_start as usize;
+        let suffix_dst = grown.suffix_start as usize;
+        grown.data[suffix_dst..].copy_from_slice(&source.data[suffix_src..]);
+
+        Ok(grown)
+    }
+}
+
+impl<const CAP: usize> Default for SizedLeaf<CAP> {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+type Leaf64 = SizedLeaf<60>;
+type Leaf256 = SizedLeaf<252>;
+type Leaf1K = SizedLeaf<1020>;
+type Leaf4K = SizedLeaf<4092>;
 
 #[derive(
     Clone, Copy, PartialEq, Eq, Debug, CheckedBitPattern, NoUninit, Default, Serialize, Deserialize,
 )]
-// u16 so that `NodeRef` has no padding bytes
 #[repr(u16)]
 enum NodeKind {
     #[default]
@@ -133,7 +197,10 @@ enum NodeKind {
     Node16,
     Node48,
     Node256,
-    BlockLeaf,
+    Leaf64,
+    Leaf256,
+    Leaf1K,
+    Leaf4K,
     Inline,
     Prefix,
     TermInfo,
@@ -463,6 +530,14 @@ impl<T: Copy + Default, const N: usize, const B: usize> Buf<T, N, B> {
     }
 }
 
+type Suffix = SmallVec<[u8; 16]>;
+
+struct Partition<H> {
+    size_bytes: usize,
+    entries: SmallVec<[(H, Suffix); 4]>,
+}
+
+// TOOD: Other map with faster hash? Or something that doesn't hash at all
 struct Allocator<T: Copy, const N: usize, const B: usize> {
     bufs: HashMap<u32, Buf<T, N, B>>,
     free: Vec<u32>,
@@ -653,13 +728,16 @@ pub struct BM25 {
     update_guard: tokio::sync::Mutex<()>,
     active_readers: AtomicUsize,
     buf_id: AtomicU32,
-    node4: RwLock<Allocator<Node4, 4946, 78>>,
-    node16: RwLock<Allocator<Node16, 1600, 25>>,
-    node48: RwLock<Allocator<Node48, 384, 6>>,
-    node256: RwLock<Allocator<Node256, 112, 2>>,
-    blocks: RwLock<Allocator<BlockLeaf, 48, 1>>,
-    prefixes: RwLock<Allocator<Prefix, 10880, 170>>,
-    term_infos: RwLock<Allocator<TermInfo, 16384, 256>>,
+    node4: RwLock<Allocator<Node4, 6532, 103>>,
+    node16: RwLock<Allocator<Node16, 1769, 28>>,
+    node48: RwLock<Allocator<Node48, 406, 7>>,
+    node256: RwLock<Allocator<Node256, 127, 2>>,
+    leaf4k: RwLock<Allocator<Leaf4K, 63, 1>>,
+    leaf1k: RwLock<Allocator<Leaf1K, 255, 4>>,
+    leaf256: RwLock<Allocator<Leaf256, 1023, 16>>,
+    leaf64: RwLock<Allocator<Leaf64, 4087, 64>>,
+    prefixes: RwLock<Allocator<Prefix, 10865, 170>>,
+    term_infos: RwLock<Allocator<TermInfo, 16256, 254>>,
 }
 
 impl BM25 {
@@ -683,7 +761,10 @@ impl BM25 {
             update_guard: tokio::sync::Mutex::new(()),
             active_readers: AtomicUsize::new(0),
             buf_id: AtomicU32::new(0),
-            blocks: RwLock::new(Allocator::new(NodeKind::BlockLeaf)),
+            leaf1k: RwLock::new(Allocator::new(NodeKind::Leaf1K)),
+            leaf64: RwLock::new(Allocator::new(NodeKind::Leaf64)),
+            leaf256: RwLock::new(Allocator::new(NodeKind::Leaf256)),
+            leaf4k: RwLock::new(Allocator::new(NodeKind::Leaf4K)),
             prefixes: RwLock::new(Allocator::new(NodeKind::Prefix)),
             node4: RwLock::new(Allocator::new(NodeKind::Node4)),
             node16: RwLock::new(Allocator::new(NodeKind::Node16)),
@@ -881,16 +962,80 @@ impl BM25 {
         Ok(grown_ref)
     }
 
-    fn branch_from_blocks(&self, partitions: HashMap<u8, BlockLeaf>) -> Result<NodeRef> {
-        let mut children = Vec::with_capacity(partitions.len());
-        {
-            let mut blocks = self.blocks.write();
-            for (key, child) in partitions {
-                let child_ref = blocks.add(child, self)?;
-                children.push((key, child_ref));
+    fn grow_leaf<H: BlockHeader>(&self, leaf_ref: NodeRef) -> Result<NodeRef> {
+        match leaf_ref.kind {
+            NodeKind::Leaf64 => {
+                let leaves = self.leaf64.read();
+                let leaf = leaves.get(leaf_ref)?;
+                let grown = Leaf256::grow_from::<H, _>(leaf)?;
+                self.leaf256.write().add(grown, self)
             }
+            NodeKind::Leaf256 => {
+                let leaves = self.leaf256.read();
+                let leaf = leaves.get(leaf_ref)?;
+                let grown = Leaf1K::grow_from::<H, _>(leaf)?;
+                self.leaf1k.write().add(grown, self)
+            }
+            NodeKind::Leaf1K => {
+                let leaves = self.leaf1k.read();
+                let leaf = leaves.get(leaf_ref)?;
+                let grown = Leaf4K::grow_from::<H, _>(leaf)?;
+                self.leaf4k.write().add(grown, self)
+            }
+            NodeKind::Leaf4K => self.split_leaf::<H>(leaf_ref),
+            _ => unreachable!(),
         }
+    }
 
+    fn with_leaf<R>(&self, node_ref: NodeRef, f: impl FnOnce(&UnsizedLeaf) -> R) -> Result<R> {
+        match node_ref.kind {
+            NodeKind::Leaf64 => {
+                let buf = self.leaf64.read();
+                Ok(f(buf.get(node_ref)?))
+            }
+            NodeKind::Leaf256 => {
+                let buf = self.leaf256.read();
+                Ok(f(buf.get(node_ref)?))
+            }
+            NodeKind::Leaf1K => {
+                let buf = self.leaf1k.read();
+                Ok(f(buf.get(node_ref)?))
+            }
+            NodeKind::Leaf4K => {
+                let buf = self.leaf4k.read();
+                Ok(f(buf.get(node_ref)?))
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn with_leaf_mut<R>(
+        &self,
+        node_ref: NodeRef,
+        f: impl FnOnce(&mut UnsizedLeaf) -> R,
+    ) -> Result<R> {
+        match node_ref.kind {
+            NodeKind::Leaf64 => {
+                let mut buf = self.leaf64.write();
+                Ok(f(buf.get_mut(node_ref)?))
+            }
+            NodeKind::Leaf256 => {
+                let mut buf = self.leaf256.write();
+                Ok(f(buf.get_mut(node_ref)?))
+            }
+            NodeKind::Leaf1K => {
+                let mut buf = self.leaf1k.write();
+                Ok(f(buf.get_mut(node_ref)?))
+            }
+            NodeKind::Leaf4K => {
+                let mut buf = self.leaf4k.write();
+                Ok(f(buf.get_mut(node_ref)?))
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn branch_from_blocks(&self, children: SmallVec<[(u8, NodeRef); 4]>) -> Result<NodeRef> {
         let count = children.len();
 
         // A single partition is a prefix
@@ -1019,23 +1164,10 @@ impl BM25 {
         let mut branch = self.node4.write().add(Node4::default(), self)?;
         branch = self.insert_child(Edge::new(branch, old_byte), old_tail)?;
 
-        let new_leaf = self.blocks.write().add(BlockLeaf::default(), self)?;
+        let new_leaf = self.leaf64.write().add(Leaf64::default(), self)?;
         branch = self.insert_child(Edge::new(branch, new_byte), new_leaf)?;
 
         self.make_prefix(&bytes[..shared_len], branch)
-    }
-
-    fn read_block_header<T: CheckedBitPattern>(&self, leaf: &BlockLeaf, index: usize) -> Result<T> {
-        ensure!(index < leaf.count as usize,);
-
-        let header_len = size_of::<T>();
-        let start = index * header_len;
-        let end = start + header_len;
-
-        match try_pod_read_unaligned(&leaf.data[start..end]) {
-            Ok(header) => Ok(header),
-            Err(error) => anyhow::bail!("invalid block header: {error:?}"),
-        }
     }
 
     async fn update_term_info(
@@ -1048,8 +1180,25 @@ impl BM25 {
         ensure!(suffix.len() <= u8::MAX as usize);
 
         let (existing_term, insert_at) = {
-            let blocks = self.blocks.read();
-            self.find_term(blocks.get(leaf_ref)?, suffix)?
+            match leaf_ref.kind {
+                NodeKind::Leaf64 => {
+                    let leaves = self.leaf64.read();
+                    self.find_term(leaves.get(leaf_ref)?, suffix)?
+                }
+                NodeKind::Leaf256 => {
+                    let leaves = self.leaf256.read();
+                    self.find_term(leaves.get(leaf_ref)?, suffix)?
+                }
+                NodeKind::Leaf1K => {
+                    let leaves = self.leaf1k.read();
+                    self.find_term(leaves.get(leaf_ref)?, suffix)?
+                }
+                NodeKind::Leaf4K => {
+                    let leaves = self.leaf4k.read();
+                    self.find_term(leaves.get(leaf_ref)?, suffix)?
+                }
+                _ => unreachable!(),
+            }
         };
 
         let info_ref = match existing_term {
@@ -1075,13 +1224,13 @@ impl BM25 {
 
     fn find_term(
         &self,
-        leaf: &BlockLeaf,
+        leaf: &UnsizedLeaf,
         lookup: &[u8],
     ) -> Result<(Option<(usize, TermHeader)>, usize)> {
         let mut insert_at = leaf.count as usize;
 
         for index in 0..leaf.count as usize {
-            let header: TermHeader = self.read_block_header(leaf, index)?;
+            let header: TermHeader = read_block_header(leaf, index)?;
             let suffix = leaf.suffix(header.offset, header.len as usize);
 
             match lookup.cmp(suffix) {
@@ -1105,35 +1254,44 @@ impl BM25 {
         insert_at: usize,
     ) -> Result<Option<NodeRef>> {
         let header_len = size_of::<TermHeader>();
-        let leaf = *self.blocks.read().get(leaf_ref)?;
 
-        let count = leaf.count as usize;
-        if leaf.count == u16::MAX {
-            return Ok(None);
-        }
+        let Some((count, suffix_start, suffix_end)) = self.with_leaf(leaf_ref, |leaf| {
+            let count = leaf.count as usize;
+            if leaf.count == u16::MAX {
+                return None;
+            }
 
-        let suffix_end = leaf.suffix_start as usize;
-        let suffix_start = suffix_end - suffix.len();
-        let headers_end = (count + 1) * header_len;
-        if headers_end > suffix_start {
+            let suffix_end = leaf.suffix_start as usize;
+            let Some(suffix_start) = suffix_end.checked_sub(suffix.len()) else {
+                return None;
+            };
+
+            let headers_end = (count + 1) * header_len;
+            if headers_end > suffix_start {
+                return None;
+            }
+
+            Some((count, suffix_start, suffix_end))
+        })?
+        else {
             return Ok(None);
-        }
+        };
 
         let info = self.term_infos.write().add(TermInfo::default(), self)?;
         let header = TermHeader::new(info, suffix_start as u16, suffix.len() as u16);
 
-        let mut terms = self.blocks.write();
-        let leaf = terms.get_mut(leaf_ref)?;
-        leaf.data[suffix_start..suffix_end].copy_from_slice(suffix);
-        leaf.suffix_start = suffix_start as u16;
+        self.with_leaf_mut(leaf_ref, |leaf| {
+            leaf.data[suffix_start..suffix_end].copy_from_slice(suffix);
+            leaf.suffix_start = suffix_start as u16;
 
-        let header_start = insert_at * header_len;
-        let header_end = header_start + header_len;
-        let header_shift_end = count * header_len;
-        let headers_to_shift = header_start..header_shift_end;
-        leaf.data.copy_within(headers_to_shift, header_end);
-        leaf.data[header_start..header_end].copy_from_slice(bytes_of(&header));
-        leaf.count += 1;
+            let header_start = insert_at * header_len;
+            let header_end = header_start + header_len;
+            let header_shift_end = count * header_len;
+            let headers_to_shift = header_start..header_shift_end;
+            leaf.data.copy_within(headers_to_shift, header_end);
+            leaf.data[header_start..header_end].copy_from_slice(bytes_of(&header));
+            leaf.count += 1;
+        })?;
 
         Ok(Some(info))
     }
@@ -1147,7 +1305,7 @@ impl BM25 {
 
         let mut root = root;
         if root.kind == NodeKind::Empty {
-            root = self.blocks.write().add(BlockLeaf::default(), self)?;
+            root = self.leaf256.write().add(BlockLeaf::default(), self)?;
         }
 
         // A prefix split rewrites the path above the leaf, so restart the walk
@@ -1159,7 +1317,9 @@ impl BM25 {
 
             loop {
                 match node_ref.kind {
-                    NodeKind::BlockLeaf => return Ok((root, parent, node_ref, byte_pos)),
+                    NodeKind::Leaf4K | NodeKind::Leaf1K | NodeKind::Leaf256 | NodeKind::Leaf64 => {
+                        return Ok((root, parent, node_ref, byte_pos));
+                    }
                     NodeKind::Prefix => {
                         let prefix = *self.prefixes.read().get(node_ref)?;
                         let rest = &bytes[byte_pos..];
@@ -1181,7 +1341,7 @@ impl BM25 {
                         let key = bytes[byte_pos];
 
                         let (updated_ref, child_ref, _) =
-                            self.child_or_create(Edge::new(node_ref, key), NodeKind::BlockLeaf)?;
+                            self.child_or_create(Edge::new(node_ref, key), NodeKind::Leaf64)?;
 
                         if updated_ref != node_ref {
                             root = self.attach(parent, updated_ref, root)?;
@@ -1222,9 +1382,9 @@ impl BM25 {
                 return Ok(root);
             }
 
-            // The block is full: split it and walk again
-            let branch_ref = self.split_leaf::<H>(leaf_ref)?;
-            root = self.attach(parent, branch_ref, root)?;
+            // The leaf is full and needs to grow
+            let updated_ref = self.grow_leaf::<H>(leaf_ref)?;
+            root = self.attach(parent, updated_ref, root)?;
             self.to_remove.lock().push(leaf_ref);
         }
     }
@@ -1240,76 +1400,117 @@ impl BM25 {
             bail!("value key suffix exceeds {} bytes", u8::MAX);
         };
 
-        let leaf = *self.blocks.read().get(leaf_ref)?;
-        for index in 0..leaf.count as usize {
-            let header: H = self.read_block_header(&leaf, index)?;
-            let suffix = leaf.suffix(header.offset(), usize::from(header.len()));
+        self.with_leaf_mut(leaf_ref, |leaf| {
+            for index in 0..leaf.count as usize {
+                let header: H = read_block_header(leaf, index)?;
+                let suffix = leaf.suffix(header.offset(), usize::from(header.len()));
 
-            if suffix == lookup {
-                let header = H::new(value, header.offset(), header.len());
-                let start = index * header_len;
-                let dest = start..start + header_len;
+                if suffix == lookup {
+                    let header = H::new(value, header.offset(), header.len());
+                    let start = index * header_len;
+                    let dest = start..start + header_len;
 
-                self.blocks.write().get_mut(leaf_ref)?.data[dest]
-                    .copy_from_slice(bytes_of(&header));
+                    leaf.data[dest].copy_from_slice(bytes_of(&header));
 
-                return Ok(true);
+                    return Ok(true);
+                }
             }
-        }
 
-        let header_start = usize::from(leaf.count) * header_len;
-        let header_end = header_start + header_len;
-        let suffix_end = usize::from(leaf.suffix_start);
-        let Some(suffix_start) = suffix_end.checked_sub(lookup.len()) else {
-            return Ok(false);
-        };
+            let header_start = usize::from(leaf.count) * header_len;
+            let header_end = header_start + header_len;
+            let suffix_end = usize::from(leaf.suffix_start);
+            let Some(suffix_start) = suffix_end.checked_sub(lookup.len()) else {
+                return Ok(false);
+            };
 
-        if header_end > suffix_start {
-            return Ok(false);
-        }
+            if header_end > suffix_start {
+                return Ok(false);
+            }
 
-        let header = H::new(value, suffix_start as u16, u16::from(lookup_len));
+            let header = H::new(value, suffix_start as u16, u16::from(lookup_len));
 
-        let mut blocks = self.blocks.write();
-        let leaf = blocks.get_mut(leaf_ref)?;
-        leaf.data[header_start..header_end].copy_from_slice(bytes_of(&header));
-        leaf.data[suffix_start..suffix_end].copy_from_slice(lookup);
-        leaf.suffix_start = header.offset();
-        leaf.count += 1;
+            leaf.data[header_start..header_end].copy_from_slice(bytes_of(&header));
+            leaf.data[suffix_start..suffix_end].copy_from_slice(lookup);
+            leaf.suffix_start = header.offset();
+            leaf.count += 1;
 
-        Ok(true)
+            Ok(true)
+        })?
     }
 
     fn split_leaf<H: BlockHeader>(&self, leaf_ref: NodeRef) -> Result<NodeRef> {
-        ensure!(leaf_ref.kind == NodeKind::BlockLeaf);
+        ensure!(leaf_ref.kind == NodeKind::Leaf4K);
 
-        let header_len = size_of::<H>();
-        let leaf = *self.blocks.read().get(leaf_ref)?;
+        fn pack_leaf<H: BlockHeader, const CAP: usize>(partition: Partition<H>) -> SizedLeaf<CAP> {
+            let header_len = size_of::<H>();
 
-        let mut partitions = HashMap::new();
-        for index in 0..leaf.count as usize {
-            let mut header: H = self.read_block_header(&leaf, index)?;
-            let (&key, rest) = leaf
-                .suffix(header.offset(), header.len() as usize)
-                .split_first()
-                .ok_or_else(|| anyhow::anyhow!("full value block has no suffix to split"))?;
+            let mut leaf = SizedLeaf::empty();
+            leaf.count = partition.entries.len() as u16;
 
-            let child = partitions.entry(key).or_insert_with(BlockLeaf::default);
-            let header_start = usize::from(child.count) * header_len;
-            let header_end = header_start + header_len;
-            let suffix_end = usize::from(child.suffix_start);
+            let mut suffix_start = CAP;
+            for (index, (mut header, suffix)) in partition.entries.into_iter().enumerate() {
+                let suffix_end = suffix_start;
+                suffix_start -= suffix.len();
+                leaf.data[suffix_start..suffix_end].copy_from_slice(&suffix);
 
-            ensure!(header_end + rest.len() <= suffix_end);
+                header.set_suffix(suffix_start as u16, suffix.len() as u16);
+                let header_start = index * header_len;
+                leaf.data[header_start..header_start + header_len]
+                    .copy_from_slice(bytes_of(&header));
+            }
 
-            let suffix_start = suffix_end - rest.len();
-            header.set_suffix(suffix_start as u16, rest.len() as u16);
-            child.data[header_start..header_end].copy_from_slice(bytes_of(&header));
-            child.data[suffix_start..suffix_end].copy_from_slice(rest);
-            child.suffix_start = header.offset();
-            child.count += 1;
+            leaf.suffix_start = suffix_start as u16;
+            leaf
         }
 
-        self.branch_from_blocks(partitions)
+        let partitions = self.with_leaf(leaf_ref, |leaf| {
+            let mut partitions: BTreeMap<u8, Partition<H>> = BTreeMap::new();
+            for index in 0..leaf.count as usize {
+                let header: H = read_block_header(leaf, index)?;
+                let suffix = leaf.suffix(header.offset(), header.len() as usize);
+
+                let Some((&key, rest)) = suffix.split_first() else {
+                    bail!("could not split suffix");
+                };
+
+                let partition = partitions.entry(key).or_insert_with(|| Partition {
+                    size_bytes: 0,
+                    entries: SmallVec::new(),
+                });
+
+                partition.size_bytes += size_of::<H>() + rest.len();
+                partition.entries.push((header, Suffix::from_slice(rest)));
+            }
+
+            Ok(partitions)
+        })??;
+
+        let children: SmallVec<[(u8, NodeRef); 4]> =
+            Result::from_iter(partitions.into_iter().map(|(key, partition)| {
+                let leaf_ref = match partition.size_bytes {
+                    0..=60 => {
+                        let leaf = pack_leaf(partition);
+                        self.leaf64.write().add(leaf, self)
+                    }
+                    61..=252 => {
+                        let leaf = pack_leaf(partition);
+                        self.leaf256.write().add(leaf, self)
+                    }
+                    253..=1020 => {
+                        let leaf = pack_leaf(partition);
+                        self.leaf1k.write().add(leaf, self)
+                    }
+                    1021..=4092 => {
+                        let leaf = pack_leaf(partition);
+                        self.leaf4k.write().add(leaf, self)
+                    }
+                    _ => bail!("leaf too large"),
+                }?;
+
+                Ok((key, leaf_ref))
+            }))?;
+
+        self.branch_from_blocks(children)
     }
 
     // A term's first posting is inlined into its postings root (`NodeKind::Inline`)
@@ -1368,9 +1569,9 @@ impl BM25 {
                 let mut node4 = self.node4.write();
                 node4.add(Node4::default(), self)?
             }
-            NodeKind::BlockLeaf => {
-                let mut terms = self.blocks.write();
-                terms.add(BlockLeaf::default(), self)?
+            NodeKind::Leaf64 => {
+                let mut leaves = self.leaf64.write();
+                leaves.add(BlockLeaf::default(), self)?
             }
             _ => unreachable!(),
         };
@@ -1395,8 +1596,8 @@ impl BM25 {
         let old_root = self.get_root("text")?;
         let mut new_root = match old_root.kind {
             NodeKind::Empty => {
-                let term_leaf = BlockLeaf::default();
-                self.blocks.write().add(term_leaf, &self)?
+                let leaf_ref = Leaf4K::default();
+                self.leaf4k.write().add(leaf_ref, &self)?
             }
             _ => old_root,
         };
@@ -1412,7 +1613,7 @@ impl BM25 {
             let mut pos = 0;
             loop {
                 match node_ref.kind {
-                    NodeKind::BlockLeaf => {
+                    NodeKind::Leaf4K | NodeKind::Leaf1K | NodeKind::Leaf256 | NodeKind::Leaf64 => {
                         let suffix = &bytes[pos..];
                         if suffix.len() <= u8::MAX as usize {
                             let updated = self
@@ -1424,7 +1625,7 @@ impl BM25 {
                             }
                         }
 
-                        let updated_ref = self.split_leaf::<TermHeader>(node_ref)?;
+                        let updated_ref = self.grow_leaf::<TermHeader>(node_ref)?;
                         new_root = self.attach(parent, updated_ref, new_root)?;
 
                         if node_ref != old_root {
@@ -1468,7 +1669,7 @@ impl BM25 {
                         let child_kind = if child_bytes > u8::MAX as usize {
                             NodeKind::Node4
                         } else {
-                            NodeKind::BlockLeaf
+                            NodeKind::Leaf64
                         };
 
                         let key = bytes[pos];
@@ -1554,7 +1755,10 @@ impl BM25 {
                 NodeKind::Node16 => self.node16.write().remove(node_ref)?,
                 NodeKind::Node48 => self.node48.write().remove(node_ref)?,
                 NodeKind::Node256 => self.node256.write().remove(node_ref)?,
-                NodeKind::BlockLeaf => self.blocks.write().remove(node_ref)?,
+                NodeKind::Leaf64 => self.leaf64.write().remove(node_ref)?,
+                NodeKind::Leaf256 => self.leaf256.write().remove(node_ref)?,
+                NodeKind::Leaf1K => self.leaf1k.write().remove(node_ref)?,
+                NodeKind::Leaf4K => self.leaf4k.write().remove(node_ref)?,
                 NodeKind::Prefix => self.prefixes.write().remove(node_ref)?,
                 NodeKind::TermInfo => self.term_infos.write().remove(node_ref)?,
                 NodeKind::Empty => anyhow::bail!("cannot remove an empty node"),
@@ -1632,20 +1836,19 @@ impl BM25 {
         let mut pos = 0;
         loop {
             match node_ref.kind {
-                NodeKind::BlockLeaf => {
-                    let terms = self.blocks.read();
-                    let leaf = terms.get(node_ref)?;
+                NodeKind::Leaf64 | NodeKind::Leaf256 | NodeKind::Leaf1K | NodeKind::Leaf4K => {
+                    return self.with_leaf(node_ref, |leaf| {
+                        for i in 0..leaf.count as usize {
+                            let header: TermHeader = read_block_header(leaf, i)?;
+                            let suffix = leaf.suffix(header.offset, header.len as usize);
 
-                    for i in 0..leaf.count as usize {
-                        let header: TermHeader = self.read_block_header(leaf, i)?;
-                        let suffix = leaf.suffix(header.offset, header.len as usize);
-
-                        if suffix == &b[pos..] {
-                            return Ok(Some(header));
+                            if suffix == &b[pos..] {
+                                return Ok(Some(header));
+                            }
                         }
-                    }
 
-                    return Ok(None);
+                        return Ok(None);
+                    })?;
                 }
                 NodeKind::Prefix => {
                     let prefix = *self.prefixes.read().get(node_ref)?;
@@ -1690,20 +1893,21 @@ impl BM25 {
     ) -> Result<()> {
         match node_ref.kind {
             NodeKind::Inline => bail!("inlined posting below a postings root"),
-            NodeKind::BlockLeaf => {
-                let blocks = self.blocks.read();
-                let leaf = blocks.get(node_ref)?;
+            NodeKind::Leaf64 | NodeKind::Leaf256 | NodeKind::Leaf1K | NodeKind::Leaf4K => {
+                self.with_leaf(node_ref, |leaf| {
+                    for index in 0..leaf.count as usize {
+                        let header: IntegerHeader = read_block_header(leaf, index)?;
+                        let mut key = path;
+                        let suffix = leaf.suffix(header.offset, usize::from(header.len));
 
-                for index in 0..leaf.count as usize {
-                    let header: IntegerHeader = self.read_block_header(leaf, index)?;
-                    let mut key = path;
-                    let suffix = leaf.suffix(header.offset, usize::from(header.len));
+                        ensure!(pos + suffix.len() == key.len(), "posting key is not a u64");
 
-                    ensure!(pos + suffix.len() == key.len(), "posting key is not a u64");
+                        key[pos..].copy_from_slice(suffix);
+                        freqs.push((u64::from_be_bytes(key), header.value));
+                    }
 
-                    key[pos..].copy_from_slice(suffix);
-                    freqs.push((u64::from_be_bytes(key), header.value));
-                }
+                    Ok(())
+                })??
             }
             NodeKind::Prefix => {
                 let prefix = *self.prefixes.read().get(node_ref)?;

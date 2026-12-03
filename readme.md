@@ -2,7 +2,7 @@ Experimental BM25 full-text indexing inspired by DuckDB’s adaptive radix trees
 
 ## Quickstart
 
-Requires Rust, Pyhton 3, and curl.
+Requires Rust, Python 3, and curl.
 
 Start the server:
 
@@ -14,7 +14,8 @@ cargo run --release
 In another terminal, download and index some Wikipedia articles, then run a query:
 
 ```sh
-# Download sample data
+# Install the Wikipedia downloader dependencies and download sample data
+python3 -m pip install pyarrow huggingface_hub
 python3 scripts/download_wikipedia.py --limit 1000 --output wikipedia.jsonl
 
 # Index documents, check server logs for progress

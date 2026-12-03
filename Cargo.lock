@@ -528,6 +528,7 @@ dependencies = [
  "rust-stemmers",
  "serde",
  "serde_json",
+ "smallvec",
  "tempfile",
  "tokio",
  "tracing",

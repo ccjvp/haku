@@ -3,9 +3,10 @@
 import argparse
 import json
 from pathlib import Path
-from urllib.error import URLError
-from urllib.parse import urlencode
-from urllib.request import urlopen
+
+import pyarrow.parquet as parquet
+from huggingface_hub import HfFileSystem
+from huggingface_hub.errors import HfHubHTTPError
 
 
 def main():
@@ -20,39 +21,35 @@ def main():
     if args.limit is not None and args.limit < 1:
         parser.error("--limit must be at least 1")
 
-    args.output.parent.mkdir(parents=True, exist_ok=True)
+    filesystem = HfFileSystem()
     count = 0
-    with args.output.open("w", encoding="utf-8") as output:
-        while args.limit is None or count < args.limit:
-            query = urlencode({
-                "dataset": "wikimedia/wikipedia",
-                "config": args.config,
-                "split": "train",
-                "offset": count,
-                "length": 100 if args.limit is None else min(100, args.limit - count),
-            })
-            try:
-                with urlopen(
-                    f"https://datasets-server.huggingface.co/rows?{query}", timeout=60
-                ) as response:
-                    page = json.load(response)
-            except (URLError, TimeoutError) as error:
-                raise SystemExit(
-                    f"Download failed after {count:,} articles: {error}"
-                ) from error
+    try:
+        shards = sorted(filesystem.glob(
+            f"datasets/wikimedia/wikipedia/{args.config}/train-*.parquet"
+        ))
+        if not shards:
+            raise SystemExit(f"No Wikipedia training shards found for {args.config}")
 
-            for item in page["rows"]:
-                article = item["row"]
-                record = {
-                    "id": str(article.get("id", count)),
-                    "title": article.get("title", ""),
-                    "text": article.get("text", ""),
-                }
-                output.write(json.dumps(record, ensure_ascii=False) + "\n")
-                count += 1
-            print(f"Saved {count:,} articles to {args.output}", flush=True)
-            if not page["rows"] or count >= page["num_rows_total"]:
-                break
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        batch_size = 1000 if args.limit is None else min(1000, args.limit)
+        with args.output.open("w", encoding="utf-8") as output:
+            for shard in shards:
+                with filesystem.open(shard, "rb") as source:
+                    with parquet.ParquetFile(source) as articles:
+                        for batch in articles.iter_batches(
+                            batch_size=batch_size, columns=["id", "title", "text"]
+                        ):
+                            if args.limit is not None:
+                                batch = batch.slice(0, args.limit - count)
+                            for article in batch.to_pylist():
+                                article["id"] = str(article["id"])
+                                output.write(json.dumps(article, ensure_ascii=False) + "\n")
+                            count += batch.num_rows
+                            print(f"Saved {count:,} articles to {args.output}", flush=True)
+                            if count == args.limit:
+                                return
+    except (OSError, HfHubHTTPError) as error:
+        raise SystemExit(f"Download failed after {count:,} articles: {error}") from error
 
 
 if __name__ == "__main__":
