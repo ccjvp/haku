@@ -5,6 +5,7 @@ use haku::wal;
 use haku::wal::WalDoc;
 use hyper::Method;
 use hyper::{Body, Request, Response, Server, StatusCode, body, header, service};
+use smallvec::SmallVec;
 use std::{convert::Infallible, net::SocketAddr, sync::Arc};
 
 pub async fn serve(io: Arc<IO>, args: Arc<Args>, bm25: Arc<BM25>) -> anyhow::Result<()> {
@@ -28,15 +29,26 @@ pub async fn serve(io: Arc<IO>, args: Arc<Args>, bm25: Arc<BM25>) -> anyhow::Res
     Ok(())
 }
 
-fn get_search_query(request: &Request<Body>) -> Option<String> {
+const DEFAULT_SEARCH_K: usize = 16;
+
+fn get_search_query(request: &Request<Body>) -> Option<(String, usize)> {
     if request.uri().path() != "/query" {
         return None;
     }
 
-    let query = request.uri().query()?;
-    form_urlencoded::parse(query.as_bytes())
-        .find(|(key, _)| key == "q")
-        .map(|(_, value)| value.into_owned())
+    let query = request.uri().query().unwrap_or_default();
+
+    let mut q = None;
+    let mut k = DEFAULT_SEARCH_K;
+    for (key, value) in form_urlencoded::parse(query.as_bytes()) {
+        match key.as_ref() {
+            "q" => q = Some(value.into_owned()),
+            "k" => k = value.parse::<usize>().ok()?,
+            _ => {}
+        }
+    }
+
+    Some((q?, k))
 }
 
 async fn handle_post(
@@ -86,22 +98,28 @@ async fn handle_post(
 }
 
 async fn handle_get(bm25: Arc<BM25>, request: Request<Body>) -> Result<Response<Body>, Infallible> {
-    let Some(query) = get_search_query(&request) else {
+    let Some((query, k)) = get_search_query(&request) else {
         return Ok(response(StatusCode::BAD_REQUEST));
     };
 
-    match bm25.search(&query) {
-        Ok(docs) => match serde_json::to_vec(&docs) {
-            Ok(body) => Ok(Response::builder()
-                .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(body))
-                .unwrap()),
-            Err(error) => {
-                tracing::error!(%error, "failed to serialize search results");
-                Ok(response(StatusCode::INTERNAL_SERVER_ERROR))
+    match bm25.search(&query, k) {
+        Ok(docs) => {
+            let mut ranked_docs = SmallVec::<[_; 16]>::from_slice(docs.as_slice());
+            ranked_docs.sort_unstable_by(|left, right| right.cmp(left));
+
+            match serde_json::to_vec(ranked_docs.as_slice()) {
+                Ok(body) => Ok(Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body))
+                    .unwrap()),
+
+                Err(error) => {
+                    tracing::error!(%error, "failed to serialize search results");
+                    Ok(response(StatusCode::INTERNAL_SERVER_ERROR))
+                }
             }
-        },
+        }
         Err(error) => {
             tracing::error!(%error, "search failed");
             Ok(response(StatusCode::INTERNAL_SERVER_ERROR))

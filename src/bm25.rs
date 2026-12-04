@@ -1,4 +1,4 @@
-use crate::{args::Args, bitmap::Bitmap, io::IO, tokenizer::tokenize, wal};
+use crate::{args::Args, bitmap::Bitmap, io::IO, minheap::MinHeap, tokenizer::tokenize, wal};
 use anyhow::{Result, bail, ensure};
 use bytemuck::{CheckedBitPattern, NoUninit, bytes_of, checked::try_pod_read_unaligned};
 use parking_lot::{Mutex, RwLock};
@@ -97,6 +97,7 @@ impl BlockHeader for TermHeader {
 struct TermInfo {
     doc_count: u32,
     total_freq: u32,
+    max_tf: u32,
     postings: NodeRef,
 }
 
@@ -721,6 +722,38 @@ impl Header {
     }
 }
 
+#[derive(Clone, Copy, Serialize)]
+pub struct ScoredDoc {
+    doc_id: u64,
+    score: f32,
+}
+
+impl ScoredDoc {
+    fn new(doc_id: u64, score: f32) -> Self {
+        Self { doc_id, score }
+    }
+}
+
+impl Ord for ScoredDoc {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.score.total_cmp(&other.score)
+    }
+}
+
+impl PartialOrd for ScoredDoc {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for ScoredDoc {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for ScoredDoc {}
+
 pub struct BM25 {
     io: Arc<IO>,
     header: RwLock<Header>,
@@ -1216,6 +1249,7 @@ impl BM25 {
         *term_infos.get_mut(info_ref)? = TermInfo {
             doc_count: info.doc_count + 1,
             total_freq: info.total_freq + freq,
+            max_tf: info.max_tf.max(freq),
             postings,
         };
 
@@ -1970,11 +2004,11 @@ impl BM25 {
         Ok(())
     }
 
-    pub fn search(&self, query: &str) -> Result<HashMap<u64, f32>> {
+    pub fn search(&self, query: &str, k: usize) -> Result<MinHeap<ScoredDoc>> {
         let started_at = Instant::now();
         let tokens = tokenize(query);
 
-        let mut out = HashMap::new();
+        let mut scores = BTreeMap::new();
         for (token, _) in tokens {
             let Some(info) = self.get_term_info(&token)? else {
                 continue;
@@ -1987,10 +2021,16 @@ impl BM25 {
             }
 
             let idf = self.idf(info.doc_count);
+
             for (doc_id, tf) in tfs {
                 let tf_idf = tf as f32 * idf;
-                *out.entry(doc_id).or_insert(0.0) += tf_idf;
+                *scores.entry(doc_id).or_insert(0.0) += tf_idf;
             }
+        }
+
+        let mut out = MinHeap::new(k.min(scores.len()));
+        for (doc_id, score) in scores {
+            out.push(ScoredDoc::new(doc_id, score));
         }
 
         let elapsed_micros = started_at.elapsed().as_micros();

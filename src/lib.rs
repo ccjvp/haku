@@ -2,6 +2,7 @@ mod args;
 mod bitmap;
 mod bm25;
 mod io;
+pub mod minheap;
 mod tokenizer;
 pub mod wal;
 
