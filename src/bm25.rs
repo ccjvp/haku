@@ -1,18 +1,10 @@
-use crate::{args::Args, bitmap::Bitmap, io::IO, minheap::MinHeap, tokenizer::tokenize, wal};
-use anyhow::{Result, bail, ensure};
-use bytemuck::{CheckedBitPattern, NoUninit, bytes_of, checked::try_pod_read_unaligned};
-use parking_lot::{Mutex, RwLock};
+use crate::{args::Args, io::IO, minheap::MinHeap, tokenizer::tokenize, wal};
+use anyhow::{Context, Result, bail, ensure};
+use bytemuck::{CheckedBitPattern, NoUninit, Pod, Zeroable};
+use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use smallvec::{SmallVec, smallvec};
-use std::{
-    cmp::Ordering,
-    collections::{BTreeMap, HashMap},
-    sync::{
-        Arc,
-        atomic::{AtomicU32, AtomicUsize},
-    },
-    time::Instant,
-};
+use std::{cmp::Ordering, collections::BTreeMap, sync::Arc, time::Instant};
 
 #[derive(Clone, Copy, Debug, CheckedBitPattern, NoUninit)]
 #[repr(C)]
@@ -102,6 +94,7 @@ struct TermInfo {
 }
 
 #[derive(Clone, Copy)]
+#[repr(C)]
 struct BlockLeaf<D: ?Sized> {
     count: u16,
     suffix_start: u16,
@@ -127,7 +120,7 @@ fn read_block_header<T: CheckedBitPattern>(leaf: &UnsizedLeaf, index: usize) -> 
     let start = index * header_len;
     let end = start + header_len;
 
-    match try_pod_read_unaligned(&leaf.data[start..end]) {
+    match bytemuck::checked::try_pod_read_unaligned(&leaf.data[start..end]) {
         Ok(header) => Ok(header),
         Err(error) => anyhow::bail!("invalid block header: {error:?}"),
     }
@@ -165,7 +158,8 @@ impl<const CAP: usize> SizedLeaf<CAP> {
             let header_size = size_of::<H>();
             let header_start = index * header_size;
             let header_range = header_start..header_start + header_size;
-            grown.data[header_range].copy_from_slice(bytes_of(&header))
+            let bytes = bytemuck::bytes_of(&header);
+            grown.data[header_range].copy_from_slice(bytes)
         }
 
         let suffix_src = source.suffix_start as usize;
@@ -187,34 +181,61 @@ type Leaf256 = SizedLeaf<252>;
 type Leaf1K = SizedLeaf<1020>;
 type Leaf4K = SizedLeaf<4092>;
 
+// SAFETY: These repr(C) leaves contain only integers and byte arrays.
+// The size checks rule out padding.
+const _: () = {
+    assert!(size_of::<Leaf64>() == 64);
+    assert!(size_of::<Leaf256>() == 256);
+    assert!(size_of::<Leaf1K>() == 1024);
+    assert!(size_of::<Leaf4K>() == 4096);
+};
+
+unsafe impl Zeroable for Leaf64 {}
+unsafe impl Pod for Leaf64 {}
+unsafe impl Zeroable for Leaf256 {}
+unsafe impl Pod for Leaf256 {}
+unsafe impl Zeroable for Leaf1K {}
+unsafe impl Pod for Leaf1K {}
+unsafe impl Zeroable for Leaf4K {}
+unsafe impl Pod for Leaf4K {}
+
 #[derive(
-    Clone, Copy, PartialEq, Eq, Debug, CheckedBitPattern, NoUninit, Default, Serialize, Deserialize,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Debug,
+    CheckedBitPattern,
+    NoUninit,
+    Default,
+    Serialize,
+    Deserialize,
+    Ord,
+    PartialOrd,
 )]
 #[repr(u16)]
 enum NodeKind {
     #[default]
-    Empty,
-    Node4,
-    Node16,
-    Node48,
-    Node256,
-    Leaf64,
-    Leaf256,
-    Leaf1K,
-    Leaf4K,
-    Inline,
-    Prefix,
-    TermInfo,
+    Empty = 0,
+    Node4 = 1,
+    Node16 = 2,
+    Node48 = 3,
+    Node256 = 4,
+    Leaf64 = 5,
+    Leaf256 = 6,
+    Leaf1K = 7,
+    Leaf4K = 8,
+    Inline = 9,
+    Prefix = 10,
+    TermInfo = 11,
 }
 
-#[derive(
-    Clone, Copy, PartialEq, Eq, Debug, CheckedBitPattern, NoUninit, Default, Serialize, Deserialize,
-)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Zeroable, Pod, Default, Serialize, Deserialize)]
 #[repr(C)]
 struct NodeRef {
     buf_id: u32,
     slot: u16,
-    kind: NodeKind,
+    kind: u16,
 }
 
 #[derive(Clone, Copy)]
@@ -231,24 +252,32 @@ impl Edge {
 
 impl NodeRef {
     fn new(kind: NodeKind, buf_id: u32, slot: u16) -> Self {
-        Self { buf_id, kind, slot }
+        Self {
+            buf_id,
+            slot,
+            kind: kind as u16,
+        }
+    }
+
+    fn kind(self) -> Result<NodeKind> {
+        let bytes = bytemuck::bytes_of(&self.kind);
+        match bytemuck::checked::try_from_bytes::<NodeKind>(bytes) {
+            Ok(kind) => Ok(*kind),
+            Err(error) => bail!("invalid node: {error:?}"),
+        }
+    }
+
+    fn is_kind(self, kind: NodeKind) -> bool {
+        self.kind == kind as u16
     }
 
     fn inline(doc_id: u64) -> Option<Self> {
         let buf_id = u32::try_from(doc_id).ok()?;
-
-        Some(Self {
-            buf_id,
-            slot: 0, // Can be used for 48 bit doc_id
-            kind: NodeKind::Inline,
-        })
+        Some(Self::new(NodeKind::Inline, buf_id, 0))
     }
 
     fn get_inline(&self) -> Option<u64> {
-        match self.kind {
-            NodeKind::Inline => Some(self.buf_id as u64),
-            _ => None,
-        }
+        self.is_kind(NodeKind::Inline).then_some(self.buf_id as u64)
     }
 }
 
@@ -294,15 +323,18 @@ fn common_len(a: &[u8], b: &[u8]) -> usize {
     a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }
 
-#[derive(Clone, Copy, Default)]
+// The 4-byte count keeps branch slots padding-free. It could be split into a
+// narrower count and a short inline prefix to avoid a separate Prefix record.
+#[derive(Clone, Copy, Default, Zeroable, Pod)]
+#[repr(C)]
 struct Node4 {
-    count: u8,
+    count: u32,
     keys: [u8; 4],
     children: [NodeRef; 4],
 }
 
 impl Node4 {
-    fn new(count: u8, keys: [u8; 4], children: [NodeRef; 4]) -> Self {
+    fn new(count: u32, keys: [u8; 4], children: [NodeRef; 4]) -> Self {
         Self {
             count,
             keys,
@@ -330,15 +362,16 @@ impl Node4 {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Zeroable, Pod)]
+#[repr(C)]
 struct Node16 {
-    count: u8,
+    count: u32,
     keys: [u8; 16],
     children: [NodeRef; 16],
 }
 
 impl Node16 {
-    fn from_node4(node: Node4) -> Self {
+    fn from_node4(node: &Node4) -> Self {
         let count = node.count as usize;
 
         let mut keys = [0; 16];
@@ -347,14 +380,10 @@ impl Node16 {
         let mut children = [NodeRef::default(); 16];
         children[..count as usize].copy_from_slice(&node.children[..count]);
 
-        Self {
-            count: node.count,
-            keys,
-            children,
-        }
+        Self::new(node.count, keys, children)
     }
 
-    fn new(count: u8, keys: [u8; 16], children: [NodeRef; 16]) -> Self {
+    fn new(count: u32, keys: [u8; 16], children: [NodeRef; 16]) -> Self {
         Self {
             count,
             keys,
@@ -385,15 +414,16 @@ impl Node16 {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Zeroable, Pod)]
+#[repr(C)]
 struct Node48 {
-    count: u8,
+    count: u32,
     keys: [u8; 256],
     children: [NodeRef; 48],
 }
 
 impl Node48 {
-    fn from_node16(node: Node16) -> Self {
+    fn from_node16(node: &Node16) -> Self {
         let count = node.count as usize;
 
         let mut keys = [u8::MAX; 256];
@@ -404,14 +434,10 @@ impl Node48 {
             children[i] = node.children[i];
         }
 
-        Self {
-            count: node.count,
-            keys,
-            children,
-        }
+        Self::new(node.count, keys, children)
     }
 
-    fn new(count: u8, keys: [u8; 256], children: [NodeRef; 48]) -> Self {
+    fn new(count: u32, keys: [u8; 256], children: [NodeRef; 48]) -> Self {
         Self {
             count,
             keys,
@@ -447,14 +473,15 @@ impl Default for Node48 {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Zeroable, Pod)]
+#[repr(C)]
 struct Node256 {
-    count: u16,
+    count: u32,
     children: [NodeRef; 256],
 }
 
 impl Node256 {
-    fn from_node48(node: Node48) -> Self {
+    fn from_node48(node: &Node48) -> Self {
         let mut children = [NodeRef::default(); 256];
 
         for (byte, key) in node.keys.iter().copied().enumerate() {
@@ -463,26 +490,23 @@ impl Node256 {
             }
         }
 
-        Self {
-            count: u16::from(node.count),
-            children,
-        }
+        Self::new(node.count, children)
     }
 
-    fn new(count: u16, children: [NodeRef; 256]) -> Self {
+    fn new(count: u32, children: [NodeRef; 256]) -> Self {
         Self { count, children }
     }
 
     #[inline(always)]
     fn child_for(&self, key: u8) -> Option<NodeRef> {
         let child = self.children[key as usize];
-        (child.kind != NodeKind::Empty).then_some(child)
+        (!child.is_kind(NodeKind::Empty)).then_some(child)
     }
 
     fn insert_child(&mut self, key: u8, child: NodeRef) -> Result<()> {
         let slot = key as usize;
 
-        ensure!(self.children[slot].kind == NodeKind::Empty);
+        ensure!(self.children[slot].is_kind(NodeKind::Empty));
 
         self.children[slot] = child;
         self.count += 1;
@@ -496,41 +520,6 @@ impl Default for Node256 {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[repr(u8)]
-enum BufState {
-    OnDisk,
-    _InMemory,
-    Dirty,
-}
-
-#[repr(C)]
-struct Buf<T: Copy, const N: usize, const B: usize> {
-    slots: [T; N],
-    free: Bitmap<B>,
-    state: BufState,
-}
-
-impl<T: Copy + Default, const N: usize, const B: usize> Buf<T, N, B> {
-    fn new() -> Self {
-        assert!(N.div_ceil(64) == B);
-
-        Self {
-            state: BufState::OnDisk,
-            slots: [T::default(); N],
-            free: Bitmap::new(true, N),
-        }
-    }
-
-    fn get(&self, slot: u16) -> &T {
-        &self.slots[slot as usize]
-    }
-
-    fn get_mut(&mut self, slot: u16) -> &mut T {
-        &mut self.slots[slot as usize]
-    }
-}
-
 type Suffix = SmallVec<[u8; 16]>;
 
 struct Partition<H> {
@@ -538,107 +527,130 @@ struct Partition<H> {
     entries: SmallVec<[(H, Suffix); 4]>,
 }
 
-// TOOD: Other map with faster hash? Or something that doesn't hash at all
-struct Allocator<T: Copy, const N: usize, const B: usize> {
-    bufs: HashMap<u32, Buf<T, N, B>>,
-    free: Vec<u32>,
-    kind: NodeKind,
+trait NodeLayout: CheckedBitPattern + NoUninit {
+    const KIND: NodeKind;
 }
 
-impl<T: Copy + Default, const N: usize, const B: usize> Allocator<T, N, B> {
-    fn new(kind: NodeKind) -> Self {
+impl NodeLayout for Node4 {
+    const KIND: NodeKind = NodeKind::Node4;
+}
+
+impl NodeLayout for Node16 {
+    const KIND: NodeKind = NodeKind::Node16;
+}
+
+impl NodeLayout for Node48 {
+    const KIND: NodeKind = NodeKind::Node48;
+}
+
+impl NodeLayout for Node256 {
+    const KIND: NodeKind = NodeKind::Node256;
+}
+
+impl NodeLayout for Leaf64 {
+    const KIND: NodeKind = NodeKind::Leaf64;
+}
+
+impl NodeLayout for Leaf256 {
+    const KIND: NodeKind = NodeKind::Leaf256;
+}
+
+impl NodeLayout for Leaf1K {
+    const KIND: NodeKind = NodeKind::Leaf1K;
+}
+
+impl NodeLayout for Leaf4K {
+    const KIND: NodeKind = NodeKind::Leaf4K;
+}
+
+impl NodeLayout for Prefix {
+    const KIND: NodeKind = NodeKind::Prefix;
+}
+
+impl NodeLayout for TermInfo {
+    const KIND: NodeKind = NodeKind::TermInfo;
+}
+
+const PAGE_SIZE: usize = 256 * 1024;
+
+struct PageArena {
+    pages: Vec<Box<[u32]>>,
+    current: BTreeMap<NodeKind, (u32, usize)>,
+}
+
+impl PageArena {
+    fn new() -> Self {
         Self {
-            bufs: HashMap::new(),
-            free: vec![],
-            kind,
+            pages: Vec::new(),
+            current: BTreeMap::new(),
         }
     }
 
-    fn get(&self, node_ref: NodeRef) -> Result<&T> {
-        let buf = self.bufs.get(&node_ref.buf_id);
-        Ok(buf.unwrap().get(node_ref.slot))
-    }
+    fn push<T: NodeLayout>(&mut self, node: &T) -> Result<NodeRef> {
+        ensure!(align_of::<T>() <= align_of::<u32>());
 
-    fn get_mut(&mut self, node_ref: NodeRef) -> Result<&mut T> {
-        ensure!(node_ref.kind == self.kind);
+        let kind = T::KIND;
+        let data = bytemuck::bytes_of(node);
+        let size = data.len();
+        ensure!(size > 0 && size <= PAGE_SIZE);
 
-        let buf = self.bufs.get_mut(&node_ref.buf_id).unwrap();
-        ensure!(!buf.free.get(node_ref.slot as usize));
+        if let Some((page_id, offset)) = self.current.get_mut(&kind) {
+            let end = *offset + size;
+            if end <= PAGE_SIZE {
+                let slot = u16::try_from(*offset / size)?;
 
-        buf.state = BufState::Dirty;
-        Ok(buf.get_mut(node_ref.slot))
-    }
+                let bytes = bytemuck::cast_slice_mut(&mut self.pages[*page_id as usize]);
+                bytes[*offset..end].copy_from_slice(data);
 
-    fn allocate(&mut self, bm25: &BM25) -> Result<u32> {
-        let buf_id = bm25.get_buf_id();
-
-        ensure!(!self.bufs.contains_key(&buf_id));
-
-        self.bufs.insert(buf_id, Buf::new());
-        Ok(buf_id)
-    }
-
-    fn remove(&mut self, node_ref: NodeRef) -> Result<()> {
-        ensure!(node_ref.kind == self.kind);
-
-        let buf = self.bufs.get_mut(&node_ref.buf_id).unwrap();
-        let slot = node_ref.slot as usize;
-
-        ensure!(!buf.free.get(slot));
-
-        let was_full = buf.free.words.iter().all(|&word| word == 0);
-
-        buf.slots[slot] = T::default();
-        buf.free.set(slot, true);
-        buf.state = BufState::Dirty;
-
-        if was_full {
-            self.free.push(node_ref.buf_id);
-        }
-
-        Ok(())
-    }
-
-    fn add(&mut self, node: T, bm25: &BM25) -> Result<NodeRef> {
-        let mut slot = None;
-
-        if let Some(buf_id) = self.free.pop() {
-            if let Some(buf) = self.bufs.get(&buf_id) {
-                for (i, w) in buf.free.words.iter().enumerate() {
-                    if *w == 0 {
-                        continue;
-                    }
-
-                    let j = i * 64 + w.trailing_zeros() as usize;
-
-                    if buf.free.get(j) {
-                        slot = Some((buf_id, j));
-                        break;
-                    }
-                }
+                *offset = end;
+                return Ok(NodeRef::new(kind, *page_id, slot));
             }
         }
 
-        let (buf_id, slot) = match slot {
-            Some(slot) => slot,
-            None => (self.allocate(bm25)?, 0),
-        };
+        let page_id = u32::try_from(self.pages.len())?;
+        let mut page = vec![0u32; PAGE_SIZE / size_of::<u32>()].into_boxed_slice();
+        bytemuck::cast_slice_mut(&mut page)[..size].copy_from_slice(data);
+        self.pages.push(page);
+        self.current.insert(kind, (page_id, size));
+        Ok(NodeRef::new(kind, page_id, 0))
+    }
 
-        let buf = match self.bufs.get_mut(&buf_id) {
-            Some(buf) => buf,
-            None => unreachable!(),
-        };
+    fn slot_range<T: NodeLayout>(&self, node_ref: NodeRef) -> Result<std::ops::Range<usize>> {
+        ensure!(node_ref.is_kind(T::KIND));
+        ensure!((node_ref.buf_id as usize) < self.pages.len());
 
-        buf.state = BufState::Dirty;
-        buf.slots[slot] = node;
-        buf.free.set(slot, false);
+        let node_size = size_of::<T>();
+        let start = usize::from(node_ref.slot) * node_size;
+        let end = start + node_size;
+        ensure!(end <= PAGE_SIZE);
 
-        // TODO: Cache if the bitmap has space?
-        if buf.free.words.iter().any(|&word| word != 0) {
-            self.free.push(buf_id);
+        Ok(start..end)
+    }
+
+    fn get_mut<T: NodeLayout>(&mut self, node_ref: NodeRef) -> Result<&mut T> {
+        let range = self.slot_range::<T>(node_ref)?;
+        let page = &mut self.pages[node_ref.buf_id as usize];
+        let bytes = bytemuck::cast_slice_mut(page);
+
+        match bytemuck::checked::try_from_bytes_mut(&mut bytes[range]) {
+            Ok(node) => Ok(node),
+            Err(error) => bail!("invalid node: {error:?}"),
         }
+    }
 
-        Ok(NodeRef::new(self.kind, buf_id, slot as u16))
+    fn get<T: NodeLayout>(&self, node_ref: NodeRef) -> Result<T> {
+        self.get_ref(node_ref).copied()
+    }
+
+    fn get_ref<T: NodeLayout>(&self, node_ref: NodeRef) -> Result<&T> {
+        let range = self.slot_range::<T>(node_ref)?;
+        let page = &self.pages[node_ref.buf_id as usize];
+        let bytes = bytemuck::cast_slice(page);
+
+        match bytemuck::checked::try_from_bytes(&bytes[range]) {
+            Ok(node) => Ok(node),
+            Err(error) => bail!("invalid node: {error:?}"),
+        }
     }
 }
 
@@ -828,7 +840,7 @@ impl<'a> TokenCursor<'a> {
 
     fn next_posting(&mut self) -> Result<Option<Posting>> {
         while let Some(mut frame) = self.stack.pop() {
-            match frame.node_ref.kind {
+            match frame.node_ref.kind()? {
                 NodeKind::Inline => {
                     ensure!(frame.depth == 0);
 
@@ -838,7 +850,7 @@ impl<'a> TokenCursor<'a> {
                     return Ok(posting);
                 }
                 NodeKind::Prefix => {
-                    let prefix = *self.bm25.prefixes.read().get(frame.node_ref)?;
+                    let prefix: Prefix = self.bm25.arena.read().get(frame.node_ref)?;
                     let child_depth = frame.depth + prefix.len as usize;
                     frame.path[frame.depth..child_depth].copy_from_slice(prefix.bytes());
 
@@ -925,20 +937,8 @@ impl<'a> TokenCursor<'a> {
 pub struct BM25 {
     io: Arc<IO>,
     header: RwLock<Header>,
-    to_remove: Mutex<Vec<NodeRef>>,
     update_guard: tokio::sync::Mutex<()>,
-    active_readers: AtomicUsize,
-    buf_id: AtomicU32,
-    node4: RwLock<Allocator<Node4, 6532, 103>>,
-    node16: RwLock<Allocator<Node16, 1769, 28>>,
-    node48: RwLock<Allocator<Node48, 406, 7>>,
-    node256: RwLock<Allocator<Node256, 127, 2>>,
-    leaf4k: RwLock<Allocator<Leaf4K, 63, 1>>,
-    leaf1k: RwLock<Allocator<Leaf1K, 255, 4>>,
-    leaf256: RwLock<Allocator<Leaf256, 1023, 16>>,
-    leaf64: RwLock<Allocator<Leaf64, 4087, 64>>,
-    prefixes: RwLock<Allocator<Prefix, 10865, 170>>,
-    term_infos: RwLock<Allocator<TermInfo, 16256, 254>>,
+    arena: RwLock<PageArena>,
 }
 
 impl BM25 {
@@ -958,35 +958,18 @@ impl BM25 {
         let bm25 = Self {
             io: io.clone(),
             header: RwLock::new(header),
-            to_remove: Mutex::new(Vec::new()),
             update_guard: tokio::sync::Mutex::new(()),
-            active_readers: AtomicUsize::new(0),
-            buf_id: AtomicU32::new(0),
-            leaf1k: RwLock::new(Allocator::new(NodeKind::Leaf1K)),
-            leaf64: RwLock::new(Allocator::new(NodeKind::Leaf64)),
-            leaf256: RwLock::new(Allocator::new(NodeKind::Leaf256)),
-            leaf4k: RwLock::new(Allocator::new(NodeKind::Leaf4K)),
-            prefixes: RwLock::new(Allocator::new(NodeKind::Prefix)),
-            node4: RwLock::new(Allocator::new(NodeKind::Node4)),
-            node16: RwLock::new(Allocator::new(NodeKind::Node16)),
-            node48: RwLock::new(Allocator::new(NodeKind::Node48)),
-            node256: RwLock::new(Allocator::new(NodeKind::Node256)),
-            term_infos: RwLock::new(Allocator::new(NodeKind::TermInfo)),
+            arena: RwLock::new(PageArena::new()),
         };
 
         Ok(bm25)
     }
 
-    fn get_buf_id(&self) -> u32 {
-        self.buf_id
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    }
-
     fn next_child(&self, node_ref: NodeRef, index: usize) -> Result<Option<(NodeRef, u8, usize)>> {
-        let next_child = match node_ref.kind {
+        let next_child = match node_ref.kind()? {
             NodeKind::Node4 => {
-                let nodes = self.node4.read();
-                let node = nodes.get(node_ref)?;
+                let arena = self.arena.read();
+                let node: &Node4 = arena.get_ref(node_ref)?;
 
                 if index >= node.count as usize {
                     return Ok(None);
@@ -995,8 +978,8 @@ impl BM25 {
                 Some((node.children[index], node.keys[index], index + 1))
             }
             NodeKind::Node16 => {
-                let nodes = self.node16.read();
-                let node = nodes.get(node_ref)?;
+                let arena = self.arena.read();
+                let node: &Node16 = arena.get_ref(node_ref)?;
 
                 if index >= node.count as usize {
                     return Ok(None);
@@ -1005,8 +988,8 @@ impl BM25 {
                 Some((node.children[index], node.keys[index], index + 1))
             }
             NodeKind::Node48 => {
-                let nodes = self.node48.read();
-                let node = nodes.get(node_ref)?;
+                let arena = self.arena.read();
+                let node: &Node48 = arena.get_ref(node_ref)?;
 
                 for key in index..node.keys.len() {
                     let child_index = node.keys[key];
@@ -1021,12 +1004,12 @@ impl BM25 {
                 None
             }
             NodeKind::Node256 => {
-                let nodes = self.node256.read();
-                let node = nodes.get(node_ref)?;
+                let arena = self.arena.read();
+                let node: &Node256 = arena.get_ref(node_ref)?;
 
                 for key in index..node.children.len() {
                     let child_ref = node.children[key];
-                    if child_ref.kind == NodeKind::Empty {
+                    if child_ref.is_kind(NodeKind::Empty) {
                         continue;
                     }
 
@@ -1048,25 +1031,25 @@ impl BM25 {
     fn child_for(&self, edge: Edge) -> anyhow::Result<Option<NodeRef>> {
         let Edge { node_ref, key } = edge;
 
-        match node_ref.kind {
+        match node_ref.kind()? {
             NodeKind::Node4 => {
-                let nodes = self.node4.read();
-                let node = nodes.get(node_ref)?;
+                let arena = self.arena.read();
+                let node: &Node4 = arena.get_ref(node_ref)?;
                 Ok(node.child_for(key))
             }
             NodeKind::Node16 => {
-                let nodes = self.node16.read();
-                let node = nodes.get(node_ref)?;
+                let arena = self.arena.read();
+                let node: &Node16 = arena.get_ref(node_ref)?;
                 Ok(node.child_for(key))
             }
             NodeKind::Node48 => {
-                let nodes = self.node48.read();
-                let node = nodes.get(node_ref)?;
+                let arena = self.arena.read();
+                let node: &Node48 = arena.get_ref(node_ref)?;
                 Ok(node.child_for(key))
             }
             NodeKind::Node256 => {
-                let nodes = self.node256.read();
-                let node = nodes.get(node_ref)?;
+                let arena = self.arena.read();
+                let node: &Node256 = arena.get_ref(node_ref)?;
                 Ok(node.child_for(key))
             }
             _ => unreachable!(),
@@ -1076,28 +1059,28 @@ impl BM25 {
     fn update_node(&self, edge: Edge, child_ref: NodeRef) -> anyhow::Result<()> {
         let Edge { node_ref, key } = edge;
 
-        match node_ref.kind {
+        match node_ref.kind()? {
             NodeKind::Node4 => {
-                let mut node4 = self.node4.write();
-                let node = node4.get_mut(node_ref)?;
+                let mut arena = self.arena.write();
+                let node: &mut Node4 = arena.get_mut(node_ref)?;
                 node.insert_child(key, child_ref)?;
                 Ok(())
             }
             NodeKind::Node16 => {
-                let mut node16 = self.node16.write();
-                let node = node16.get_mut(node_ref)?;
+                let mut arena = self.arena.write();
+                let node: &mut Node16 = arena.get_mut(node_ref)?;
                 node.insert_child(key, child_ref)?;
                 Ok(())
             }
             NodeKind::Node48 => {
-                let mut node48 = self.node48.write();
-                let node = node48.get_mut(node_ref)?;
+                let mut arena = self.arena.write();
+                let node: &mut Node48 = arena.get_mut(node_ref)?;
                 node.insert_child(key, child_ref)?;
                 Ok(())
             }
             NodeKind::Node256 => {
-                let mut node256 = self.node256.write();
-                let node = node256.get_mut(node_ref)?;
+                let mut arena = self.arena.write();
+                let node: &mut Node256 = arena.get_mut(node_ref)?;
                 node.insert_child(key, child_ref)?;
                 Ok(())
             }
@@ -1111,10 +1094,10 @@ impl BM25 {
             key,
         } = edge;
 
-        match parent_ref.kind {
+        match parent_ref.kind()? {
             NodeKind::Node4 => {
-                let mut node4 = self.node4.write();
-                let node = node4.get_mut(parent_ref)?;
+                let mut arena = self.arena.write();
+                let node: &mut Node4 = arena.get_mut(parent_ref)?;
                 for i in 0..node.count as usize {
                     if node.keys[i] == key {
                         node.children[i] = node_ref;
@@ -1124,8 +1107,8 @@ impl BM25 {
                 unreachable!()
             }
             NodeKind::Node16 => {
-                let mut node16 = self.node16.write();
-                let node = node16.get_mut(parent_ref)?;
+                let mut arena = self.arena.write();
+                let node: &mut Node16 = arena.get_mut(parent_ref)?;
                 for i in 0..node.count as usize {
                     if node.keys[i] == key {
                         node.children[i] = node_ref;
@@ -1136,8 +1119,8 @@ impl BM25 {
                 unreachable!()
             }
             NodeKind::Node48 => {
-                let mut node48 = self.node48.write();
-                let node = node48.get_mut(parent_ref)?;
+                let mut arena = self.arena.write();
+                let node: &mut Node48 = arena.get_mut(parent_ref)?;
                 let key_index = node.keys[key as usize];
 
                 ensure!(key_index != u8::MAX);
@@ -1146,11 +1129,11 @@ impl BM25 {
                 Ok(())
             }
             NodeKind::Node256 => {
-                let mut node256 = self.node256.write();
-                let node = node256.get_mut(parent_ref)?;
+                let mut arena = self.arena.write();
+                let node: &mut Node256 = arena.get_mut(parent_ref)?;
                 let slot = key as usize;
 
-                ensure!(node.children[slot].kind != NodeKind::Empty);
+                ensure!(!node.children[slot].is_kind(NodeKind::Empty));
 
                 node.children[slot] = node_ref;
                 Ok(())
@@ -1160,25 +1143,25 @@ impl BM25 {
     }
 
     fn is_full(&self, node_ref: NodeRef) -> anyhow::Result<bool> {
-        match node_ref.kind {
+        match node_ref.kind()? {
             NodeKind::Node4 => {
-                let nodes = self.node4.read();
-                let node = nodes.get(node_ref)?;
+                let arena = self.arena.read();
+                let node: &Node4 = arena.get_ref(node_ref)?;
                 Ok(node.count as usize == node.children.len())
             }
             NodeKind::Node16 => {
-                let nodes = self.node16.read();
-                let node = nodes.get(node_ref)?;
+                let arena = self.arena.read();
+                let node: &Node16 = arena.get_ref(node_ref)?;
                 Ok(node.count as usize == node.children.len())
             }
             NodeKind::Node48 => {
-                let nodes = self.node48.read();
-                let node = nodes.get(node_ref)?;
+                let arena = self.arena.read();
+                let node: &Node48 = arena.get_ref(node_ref)?;
                 Ok(node.count as usize == node.children.len())
             }
             NodeKind::Node256 => {
-                let nodes = self.node256.read();
-                let node = nodes.get(node_ref)?;
+                let arena = self.arena.read();
+                let node: &Node256 = arena.get_ref(node_ref)?;
                 Ok(node.count as usize == node.children.len())
             }
             _ => unreachable!(),
@@ -1197,24 +1180,21 @@ impl BM25 {
     }
 
     fn grow_node(&self, node_ref: NodeRef) -> Result<NodeRef> {
-        let grown_ref = match node_ref.kind {
+        let grown_ref = match node_ref.kind()? {
             NodeKind::Node4 => {
-                let nodes = self.node4.read();
-                let node = nodes.get(node_ref)?;
-                let grown = Node16::from_node4(*node);
-                self.node16.write().add(grown, self)?
+                let mut arena = self.arena.write();
+                let n16 = Node16::from_node4(arena.get_ref(node_ref)?);
+                arena.push(&n16)?
             }
             NodeKind::Node16 => {
-                let nodes = self.node16.read();
-                let node = nodes.get(node_ref)?;
-                let grown = Node48::from_node16(*node);
-                self.node48.write().add(grown, self)?
+                let mut arena = self.arena.write();
+                let n48 = Node48::from_node16(arena.get_ref(node_ref)?);
+                arena.push(&n48)?
             }
             NodeKind::Node48 => {
-                let nodes = self.node48.read();
-                let node = nodes.get(node_ref)?;
-                let grown = Node256::from_node48(*node);
-                self.node256.write().add(grown, self)?
+                let mut arena = self.arena.write();
+                let n256 = Node256::from_node48(arena.get_ref(node_ref)?);
+                arena.push(&n256)?
             }
             _ => unreachable!(),
         };
@@ -1223,24 +1203,21 @@ impl BM25 {
     }
 
     fn grow_leaf<H: BlockHeader>(&self, leaf_ref: NodeRef) -> Result<NodeRef> {
-        match leaf_ref.kind {
+        match leaf_ref.kind()? {
             NodeKind::Leaf64 => {
-                let leaves = self.leaf64.read();
-                let leaf = leaves.get(leaf_ref)?;
-                let grown = Leaf256::grow_from::<H, _>(leaf)?;
-                self.leaf256.write().add(grown, self)
+                let mut arena = self.arena.write();
+                let grown = Leaf256::grow_from::<H, _>(arena.get_ref::<Leaf64>(leaf_ref)?)?;
+                arena.push(&grown)
             }
             NodeKind::Leaf256 => {
-                let leaves = self.leaf256.read();
-                let leaf = leaves.get(leaf_ref)?;
-                let grown = Leaf1K::grow_from::<H, _>(leaf)?;
-                self.leaf1k.write().add(grown, self)
+                let mut arena = self.arena.write();
+                let grown = Leaf1K::grow_from::<H, _>(arena.get_ref::<Leaf256>(leaf_ref)?)?;
+                arena.push(&grown)
             }
             NodeKind::Leaf1K => {
-                let leaves = self.leaf1k.read();
-                let leaf = leaves.get(leaf_ref)?;
-                let grown = Leaf4K::grow_from::<H, _>(leaf)?;
-                self.leaf4k.write().add(grown, self)
+                let mut arena = self.arena.write();
+                let grown = Leaf4K::grow_from::<H, _>(arena.get_ref::<Leaf1K>(leaf_ref)?)?;
+                arena.push(&grown)
             }
             NodeKind::Leaf4K => self.split_leaf::<H>(leaf_ref),
             _ => unreachable!(),
@@ -1248,22 +1225,22 @@ impl BM25 {
     }
 
     fn with_leaf<R>(&self, node_ref: NodeRef, f: impl FnOnce(&UnsizedLeaf) -> R) -> Result<R> {
-        match node_ref.kind {
+        match node_ref.kind()? {
             NodeKind::Leaf64 => {
-                let buf = self.leaf64.read();
-                Ok(f(buf.get(node_ref)?))
+                let arena = self.arena.read();
+                Ok(f(arena.get_ref::<Leaf64>(node_ref)?))
             }
             NodeKind::Leaf256 => {
-                let buf = self.leaf256.read();
-                Ok(f(buf.get(node_ref)?))
+                let arena = self.arena.read();
+                Ok(f(arena.get_ref::<Leaf256>(node_ref)?))
             }
             NodeKind::Leaf1K => {
-                let buf = self.leaf1k.read();
-                Ok(f(buf.get(node_ref)?))
+                let arena = self.arena.read();
+                Ok(f(arena.get_ref::<Leaf1K>(node_ref)?))
             }
             NodeKind::Leaf4K => {
-                let buf = self.leaf4k.read();
-                Ok(f(buf.get(node_ref)?))
+                let arena = self.arena.read();
+                Ok(f(arena.get_ref::<Leaf4K>(node_ref)?))
             }
             _ => unreachable!(),
         }
@@ -1274,22 +1251,22 @@ impl BM25 {
         node_ref: NodeRef,
         f: impl FnOnce(&mut UnsizedLeaf) -> R,
     ) -> Result<R> {
-        match node_ref.kind {
+        match node_ref.kind()? {
             NodeKind::Leaf64 => {
-                let mut buf = self.leaf64.write();
-                Ok(f(buf.get_mut(node_ref)?))
+                let mut arena = self.arena.write();
+                Ok(f(arena.get_mut::<Leaf64>(node_ref)?))
             }
             NodeKind::Leaf256 => {
-                let mut buf = self.leaf256.write();
-                Ok(f(buf.get_mut(node_ref)?))
+                let mut arena = self.arena.write();
+                Ok(f(arena.get_mut::<Leaf256>(node_ref)?))
             }
             NodeKind::Leaf1K => {
-                let mut buf = self.leaf1k.write();
-                Ok(f(buf.get_mut(node_ref)?))
+                let mut arena = self.arena.write();
+                Ok(f(arena.get_mut::<Leaf1K>(node_ref)?))
             }
             NodeKind::Leaf4K => {
-                let mut buf = self.leaf4k.write();
-                Ok(f(buf.get_mut(node_ref)?))
+                let mut arena = self.arena.write();
+                Ok(f(arena.get_mut::<Leaf4K>(node_ref)?))
             }
             _ => unreachable!(),
         }
@@ -1314,8 +1291,8 @@ impl BM25 {
                     child_slots[index] = child_ref;
                 }
 
-                let n4 = Node4::new(count as u8, keys, child_slots);
-                self.node4.write().add(n4, self)
+                let n4 = Node4::new(count as u32, keys, child_slots);
+                self.arena.write().push(&n4)
             }
             5..=16 => {
                 let mut keys = [0; 16];
@@ -1326,8 +1303,8 @@ impl BM25 {
                     child_slots[index] = child_ref;
                 }
 
-                let n16 = Node16::new(count as u8, keys, child_slots);
-                self.node16.write().add(n16, self)
+                let n16 = Node16::new(count as u32, keys, child_slots);
+                self.arena.write().push(&n16)
             }
             17..=48 => {
                 let mut keys = [u8::MAX; 256];
@@ -1338,8 +1315,8 @@ impl BM25 {
                     child_slots[index] = child_ref;
                 }
 
-                let n48 = Node48::new(count as u8, keys, child_slots);
-                self.node48.write().add(n48, self)
+                let n48 = Node48::new(count as u32, keys, child_slots);
+                self.arena.write().push(&n48)
             }
             49..=256 => {
                 let mut child_slots = [NodeRef::default(); 256];
@@ -1348,8 +1325,8 @@ impl BM25 {
                     child_slots[key as usize] = child_ref;
                 }
 
-                let n256 = Node256::new(count as u16, child_slots);
-                self.node256.write().add(n256, self)
+                let n256 = Node256::new(count as u32, child_slots);
+                self.arena.write().push(&n256)
             }
             _ => unreachable!(),
         }
@@ -1360,51 +1337,46 @@ impl BM25 {
         let mut next = child;
         for chunk in bytes.rchunks(Prefix::CAP) {
             let prefix = Prefix::new(chunk, next);
-            next = self.prefixes.write().add(prefix, self)?;
+            next = self.arena.write().push(&prefix)?;
         }
 
         Ok(next)
     }
 
     // Replace the old child with new one, retrurning the root.
-    fn attach(&self, parent: Parent, child: NodeRef, root: NodeRef) -> Result<NodeRef> {
+    fn attach(&self, parent: Parent, child_ref: NodeRef, root_ref: NodeRef) -> Result<NodeRef> {
         match parent {
-            Parent::Root => Ok(child),
+            Parent::Root => Ok(child_ref),
             Parent::Inner(edge) => {
-                self.insert_node(edge, child)?;
-                Ok(root)
+                self.insert_node(edge, child_ref)?;
+                Ok(root_ref)
             }
             Parent::Prefix(prefix_ref) => {
-                if child.kind == NodeKind::Prefix {
-                    let child_prefix = *self.prefixes.read().get(child)?;
+                if child_ref.is_kind(NodeKind::Prefix) {
+                    let child: Prefix = self.arena.read().get(child_ref)?;
 
                     // Merge consecutive prefixes if possible
-                    let merged = {
-                        let mut prefixes = self.prefixes.write();
-                        let parent_prefix = prefixes.get_mut(prefix_ref)?;
-                        let len = parent_prefix.len as usize;
-                        let total = len + child_prefix.len as usize;
+                    {
+                        let mut arena = self.arena.write();
+                        let parent = arena.get_mut::<Prefix>(prefix_ref)?;
+                        let len = parent.len as usize;
+                        let total = len + child.len as usize;
 
                         if total <= Prefix::CAP {
-                            parent_prefix.data[len..total].copy_from_slice(child_prefix.bytes());
-                            parent_prefix.len = total as u8;
-                            parent_prefix.child = child_prefix.child;
-                            true
+                            parent.data[len..total].copy_from_slice(child.bytes());
+                            parent.len = total as u8;
+                            parent.child = child.child;
                         } else {
-                            parent_prefix.child = child;
-                            false
+                            parent.child = child_ref;
                         }
-                    };
-
-                    if merged {
-                        self.to_remove.lock().push(child);
                     }
 
-                    return Ok(root);
+                    return Ok(root_ref);
                 }
 
-                self.prefixes.write().get_mut(prefix_ref)?.child = child;
-                Ok(root)
+                self.arena.write().get_mut::<Prefix>(prefix_ref)?.child = child_ref;
+
+                Ok(root_ref)
             }
         }
     }
@@ -1415,16 +1387,16 @@ impl BM25 {
         new_byte: u8,
         shared_len: usize,
     ) -> Result<NodeRef> {
-        let prefix = *self.prefixes.read().get(prefix_ref)?;
+        let prefix: Prefix = self.arena.read().get(prefix_ref)?;
         let bytes = prefix.bytes();
 
         let old_byte = bytes[shared_len];
         let old_tail = self.make_prefix(&bytes[shared_len + 1..], prefix.child)?;
 
-        let mut branch = self.node4.write().add(Node4::default(), self)?;
+        let mut branch = self.arena.write().push(&Node4::default())?;
         branch = self.insert_child(Edge::new(branch, old_byte), old_tail)?;
 
-        let new_leaf = self.leaf64.write().add(Leaf64::default(), self)?;
+        let new_leaf = self.arena.write().push(&Leaf64::default())?;
         branch = self.insert_child(Edge::new(branch, new_byte), new_leaf)?;
 
         self.make_prefix(&bytes[..shared_len], branch)
@@ -1440,22 +1412,26 @@ impl BM25 {
         ensure!(suffix.len() <= u8::MAX as usize);
 
         let (existing_term, insert_at) = {
-            match leaf_ref.kind {
+            match leaf_ref.kind()? {
                 NodeKind::Leaf64 => {
-                    let leaves = self.leaf64.read();
-                    self.find_term(leaves.get(leaf_ref)?, suffix)?
+                    let arena = self.arena.read();
+                    let leaf = arena.get_ref::<Leaf64>(leaf_ref)?;
+                    self.find_term(leaf, suffix)?
                 }
                 NodeKind::Leaf256 => {
-                    let leaves = self.leaf256.read();
-                    self.find_term(leaves.get(leaf_ref)?, suffix)?
+                    let arena = self.arena.read();
+                    let leaf = arena.get_ref::<Leaf256>(leaf_ref)?;
+                    self.find_term(leaf, suffix)?
                 }
                 NodeKind::Leaf1K => {
-                    let leaves = self.leaf1k.read();
-                    self.find_term(leaves.get(leaf_ref)?, suffix)?
+                    let arena = self.arena.read();
+                    let leaf = arena.get_ref::<Leaf1K>(leaf_ref)?;
+                    self.find_term(leaf, suffix)?
                 }
                 NodeKind::Leaf4K => {
-                    let leaves = self.leaf4k.read();
-                    self.find_term(leaves.get(leaf_ref)?, suffix)?
+                    let arena = self.arena.read();
+                    let leaf = arena.get_ref::<Leaf4K>(leaf_ref)?;
+                    self.find_term(leaf, suffix)?
                 }
                 _ => unreachable!(),
             }
@@ -1469,11 +1445,11 @@ impl BM25 {
             },
         };
 
-        let info = *self.term_infos.read().get(info_ref)?;
+        let info: TermInfo = self.arena.read().get(info_ref)?;
         let postings = self.update_postings(info, doc_id, freq).await?;
 
-        let mut term_infos = self.term_infos.write();
-        *term_infos.get_mut(info_ref)? = TermInfo {
+        let mut arena = self.arena.write();
+        *arena.get_mut::<TermInfo>(info_ref)? = TermInfo {
             doc_count: info.doc_count + 1,
             total_freq: info.total_freq + freq,
             max_tf: info.max_tf.max(freq),
@@ -1523,22 +1499,18 @@ impl BM25 {
             }
 
             let suffix_end = leaf.suffix_start as usize;
-            let Some(suffix_start) = suffix_end.checked_sub(suffix.len()) else {
-                return None;
-            };
-
             let headers_end = (count + 1) * header_len;
-            if headers_end > suffix_start {
+            if headers_end + suffix.len() > suffix_end {
                 return None;
             }
 
-            Some((count, suffix_start, suffix_end))
+            Some((count, suffix_end - suffix.len(), suffix_end))
         })?
         else {
             return Ok(None);
         };
 
-        let info = self.term_infos.write().add(TermInfo::default(), self)?;
+        let info = self.arena.write().push(&TermInfo::default())?;
         let header = TermHeader::new(info, suffix_start as u16, suffix.len() as u16);
 
         self.with_leaf_mut(leaf_ref, |leaf| {
@@ -1550,7 +1522,7 @@ impl BM25 {
             let header_shift_end = count * header_len;
             let headers_to_shift = header_start..header_shift_end;
             leaf.data.copy_within(headers_to_shift, header_end);
-            leaf.data[header_start..header_end].copy_from_slice(bytes_of(&header));
+            leaf.data[header_start..header_end].copy_from_slice(bytemuck::bytes_of(&header));
             leaf.count += 1;
         })?;
 
@@ -1562,11 +1534,14 @@ impl BM25 {
         root: NodeRef,
         bytes: &[u8],
     ) -> Result<(NodeRef, Parent, NodeRef, usize)> {
-        ensure!(root.kind != NodeKind::Inline, "cannot walk an inline node");
+        ensure!(
+            !root.is_kind(NodeKind::Inline),
+            "cannot walk an inline node"
+        );
 
         let mut root = root;
-        if root.kind == NodeKind::Empty {
-            root = self.leaf256.write().add(BlockLeaf::default(), self)?;
+        if root.is_kind(NodeKind::Empty) {
+            root = self.arena.write().push(&Leaf256::default())?;
         }
 
         // A prefix split rewrites the path above the leaf, so restart the walk
@@ -1577,12 +1552,12 @@ impl BM25 {
             let mut byte_pos = 0;
 
             loop {
-                match node_ref.kind {
+                match node_ref.kind()? {
                     NodeKind::Leaf4K | NodeKind::Leaf1K | NodeKind::Leaf256 | NodeKind::Leaf64 => {
                         return Ok((root, parent, node_ref, byte_pos));
                     }
                     NodeKind::Prefix => {
-                        let prefix = *self.prefixes.read().get(node_ref)?;
+                        let prefix: Prefix = self.arena.read().get(node_ref)?;
                         let rest = &bytes[byte_pos..];
                         let shared = common_len(prefix.bytes(), rest);
 
@@ -1593,7 +1568,6 @@ impl BM25 {
                         } else {
                             let replacement = self.split_prefix(node_ref, rest[shared], shared)?;
                             root = self.attach(parent, replacement, root)?;
-                            self.to_remove.lock().push(node_ref);
 
                             continue 'restart;
                         }
@@ -1606,7 +1580,6 @@ impl BM25 {
 
                         if updated_ref != node_ref {
                             root = self.attach(parent, updated_ref, root)?;
-                            self.to_remove.lock().push(node_ref);
                         }
 
                         parent = Parent::Inner(Edge::new(updated_ref, key));
@@ -1646,7 +1619,6 @@ impl BM25 {
             // The leaf is full and needs to grow
             let updated_ref = self.grow_leaf::<H>(leaf_ref)?;
             root = self.attach(parent, updated_ref, root)?;
-            self.to_remove.lock().push(leaf_ref);
         }
     }
 
@@ -1674,7 +1646,7 @@ impl BM25 {
                         let header = H::new(value, header.offset(), header.len());
                         let header_start = index * header_len;
                         let header_range = header_start..header_start + header_len;
-                        leaf.data[header_range].copy_from_slice(bytes_of(&header));
+                        leaf.data[header_range].copy_from_slice(bytemuck::bytes_of(&header));
 
                         return Ok(true);
                     }
@@ -1687,22 +1659,19 @@ impl BM25 {
             }
 
             let suffix_end = usize::from(leaf.suffix_start);
-            let Some(suffix_start) = suffix_end.checked_sub(lookup.len()) else {
-                return Ok(false);
-            };
-
             let old_headers_end = count * header_len;
             let new_headers_end = old_headers_end + header_len;
-            if new_headers_end > suffix_start {
+            if new_headers_end + lookup.len() > suffix_end {
                 return Ok(false);
             }
 
+            let suffix_start = suffix_end - lookup.len();
             let header = H::new(value, suffix_start as u16, u16::from(lookup_len));
             let header_start = insert_at * header_len;
             let header_end = header_start + header_len;
             let header_shift = header_start..old_headers_end;
             leaf.data.copy_within(header_shift, header_end);
-            leaf.data[header_start..header_end].copy_from_slice(bytes_of(&header));
+            leaf.data[header_start..header_end].copy_from_slice(bytemuck::bytes_of(&header));
             leaf.data[suffix_start..suffix_end].copy_from_slice(lookup);
             leaf.suffix_start = header.offset();
             leaf.count += 1;
@@ -1712,7 +1681,7 @@ impl BM25 {
     }
 
     fn split_leaf<H: BlockHeader>(&self, leaf_ref: NodeRef) -> Result<NodeRef> {
-        ensure!(leaf_ref.kind == NodeKind::Leaf4K);
+        ensure!(leaf_ref.is_kind(NodeKind::Leaf4K));
 
         fn pack_leaf<H: BlockHeader, const CAP: usize>(partition: Partition<H>) -> SizedLeaf<CAP> {
             let header_len = size_of::<H>();
@@ -1729,7 +1698,7 @@ impl BM25 {
                 header.set_suffix(suffix_start as u16, suffix.len() as u16);
                 let header_start = index * header_len;
                 leaf.data[header_start..header_start + header_len]
-                    .copy_from_slice(bytes_of(&header));
+                    .copy_from_slice(bytemuck::bytes_of(&header));
             }
 
             leaf.suffix_start = suffix_start as u16;
@@ -1762,20 +1731,20 @@ impl BM25 {
             Result::from_iter(partitions.into_iter().map(|(key, partition)| {
                 let leaf_ref = match partition.size_bytes {
                     0..=60 => {
-                        let leaf = pack_leaf(partition);
-                        self.leaf64.write().add(leaf, self)
+                        let leaf: Leaf64 = pack_leaf(partition);
+                        self.arena.write().push(&leaf)
                     }
                     61..=252 => {
-                        let leaf = pack_leaf(partition);
-                        self.leaf256.write().add(leaf, self)
+                        let leaf: Leaf256 = pack_leaf(partition);
+                        self.arena.write().push(&leaf)
                     }
                     253..=1020 => {
-                        let leaf = pack_leaf(partition);
-                        self.leaf1k.write().add(leaf, self)
+                        let leaf: Leaf1K = pack_leaf(partition);
+                        self.arena.write().push(&leaf)
                     }
                     1021..=4092 => {
-                        let leaf = pack_leaf(partition);
-                        self.leaf4k.write().add(leaf, self)
+                        let leaf: Leaf4K = pack_leaf(partition);
+                        self.arena.write().push(&leaf)
                     }
                     _ => bail!("leaf too large"),
                 }?;
@@ -1810,7 +1779,7 @@ impl BM25 {
             None => info.postings,
         };
 
-        if root.kind == NodeKind::Empty {
+        if root.is_kind(NodeKind::Empty) {
             if let Some(inline_ref) = NodeRef::inline(doc_id) {
                 return Ok(inline_ref);
             }
@@ -1839,12 +1808,12 @@ impl BM25 {
 
         let child_ref = match child_kind {
             NodeKind::Node4 => {
-                let mut node4 = self.node4.write();
-                node4.add(Node4::default(), self)?
+                let mut arena = self.arena.write();
+                arena.push(&Node4::default())?
             }
             NodeKind::Leaf64 => {
-                let mut leaves = self.leaf64.write();
-                leaves.add(BlockLeaf::default(), self)?
+                let mut arena = self.arena.write();
+                arena.push(&Leaf64::default())?
             }
             _ => unreachable!(),
         };
@@ -1867,10 +1836,10 @@ impl BM25 {
         let tokens = tokenize(doc);
 
         let old_root = self.get_root("text")?;
-        let mut new_root = match old_root.kind {
+        let mut new_root = match old_root.kind()? {
             NodeKind::Empty => {
                 let leaf_ref = Leaf4K::default();
-                self.leaf4k.write().add(leaf_ref, &self)?
+                self.arena.write().push(&leaf_ref)?
             }
             _ => old_root,
         };
@@ -1885,7 +1854,7 @@ impl BM25 {
             let mut parent = Parent::Root;
             let mut pos = 0;
             loop {
-                match node_ref.kind {
+                match node_ref.kind()? {
                     NodeKind::Leaf4K | NodeKind::Leaf1K | NodeKind::Leaf256 | NodeKind::Leaf64 => {
                         let suffix = &bytes[pos..];
                         if suffix.len() <= u8::MAX as usize {
@@ -1901,11 +1870,7 @@ impl BM25 {
                         let updated_ref = self.grow_leaf::<TermHeader>(node_ref)?;
                         new_root = self.attach(parent, updated_ref, new_root)?;
 
-                        if node_ref != old_root {
-                            self.to_remove.lock().push(node_ref);
-                        }
-
-                        let path_changed = updated_ref.kind == NodeKind::Prefix;
+                        let path_changed = updated_ref.is_kind(NodeKind::Prefix);
                         if path_changed {
                             node_ref = new_root;
                             parent = Parent::Root;
@@ -1915,7 +1880,7 @@ impl BM25 {
                         }
                     }
                     NodeKind::Prefix => {
-                        let prefix = *self.prefixes.read().get(node_ref)?;
+                        let prefix: Prefix = self.arena.read().get(node_ref)?;
                         let rest = &bytes[pos..];
                         let shared = common_len(prefix.bytes(), rest);
 
@@ -1926,10 +1891,6 @@ impl BM25 {
                         } else {
                             let replacement = self.split_prefix(node_ref, rest[shared], shared)?;
                             new_root = self.attach(parent, replacement, new_root)?;
-
-                            if node_ref != old_root {
-                                self.to_remove.lock().push(node_ref);
-                            }
 
                             // The path above the leaf changed; restart the walk.
                             node_ref = new_root;
@@ -1952,10 +1913,6 @@ impl BM25 {
 
                         if updated_ref != node_ref {
                             new_root = self.attach(parent, updated_ref, new_root)?;
-
-                            if node_ref != old_root {
-                                self.to_remove.lock().push(node_ref);
-                            }
                         }
 
                         node_ref = child_ref;
@@ -1968,19 +1925,12 @@ impl BM25 {
                 }
             }
 
-            len = match len.checked_add(freq) {
-                Some(len) => len,
-                None => anyhow::bail!("document length overflow"),
-            };
+            len = u32::try_from(u64::from(len) + u64::from(freq))
+                .context("document length overflow")?;
         }
 
         self.set_doc_length(doc_id, len).await?;
         self.update_header(new_root, len)?;
-
-        // Empty nodes are not allocated
-        if new_root != old_root && old_root.kind != NodeKind::Empty {
-            self.to_remove.lock().push(old_root);
-        }
 
         Ok(())
     }
@@ -1989,58 +1939,16 @@ impl BM25 {
         {
             let mut header = self.header.write();
 
-            let doc_count = match header.doc_count.checked_add(1) {
-                Some(count) => count,
-                None => anyhow::bail!("document count overflow"),
-            };
-
-            let token_count = match header.token_count.checked_add(len) {
-                Some(count) => count,
-                None => anyhow::bail!("token count overflow"),
-            };
+            let doc_count = u32::try_from(u64::from(header.doc_count) + 1)
+                .context("document count overflow")?;
+            let token_count = u32::try_from(u64::from(header.token_count) + u64::from(len))
+                .context("token count overflow")?;
 
             header.doc_count = doc_count;
             header.token_count = token_count;
         }
 
         self.set_root("text", text_root)?;
-        Ok(())
-    }
-
-    fn get_active_readers(&self) -> usize {
-        self.active_readers
-            .load(std::sync::atomic::Ordering::SeqCst)
-    }
-
-    async fn remove_nodes(&self) -> Result<()> {
-        if self.get_active_readers() != 0 {
-            return Ok(());
-        }
-
-        let mut to_remove = self.to_remove.lock();
-        if to_remove.is_empty() {
-            return Ok(());
-        }
-
-        while let Some(&node_ref) = to_remove.last() {
-            match node_ref.kind {
-                NodeKind::Node4 => self.node4.write().remove(node_ref)?,
-                NodeKind::Node16 => self.node16.write().remove(node_ref)?,
-                NodeKind::Node48 => self.node48.write().remove(node_ref)?,
-                NodeKind::Node256 => self.node256.write().remove(node_ref)?,
-                NodeKind::Leaf64 => self.leaf64.write().remove(node_ref)?,
-                NodeKind::Leaf256 => self.leaf256.write().remove(node_ref)?,
-                NodeKind::Leaf1K => self.leaf1k.write().remove(node_ref)?,
-                NodeKind::Leaf4K => self.leaf4k.write().remove(node_ref)?,
-                NodeKind::Prefix => self.prefixes.write().remove(node_ref)?,
-                NodeKind::TermInfo => self.term_infos.write().remove(node_ref)?,
-                NodeKind::Empty => anyhow::bail!("cannot remove an empty node"),
-                NodeKind::Inline => anyhow::bail!("cannot remove an inlined posting"),
-            }
-
-            to_remove.pop();
-        }
-
         Ok(())
     }
 
@@ -2062,12 +1970,8 @@ impl BM25 {
             let doc = wal::read_document(&self.io, &args.wal_dir, cursor).await?;
 
             self.upsert(doc.id, &doc.text).await?;
-            self.remove_nodes().await?;
 
-            cursor = match cursor.checked_add(1) {
-                Some(c) => c,
-                None => bail!("WAL document id overflow"),
-            };
+            cursor += 1;
 
             wal::write_sequence(&self.io, &args.wal_dir, "cursor", cursor).await?;
             processed += 1;
@@ -2087,8 +1991,6 @@ impl BM25 {
             }
         }
 
-        self.remove_nodes().await?;
-
         Ok(())
     }
 
@@ -2097,7 +1999,7 @@ impl BM25 {
             return Ok(None);
         };
 
-        Ok(Some(*self.term_infos.read().get(header.info)?))
+        Ok(Some(self.arena.read().get(header.info)?))
     }
 
     fn get_term_header(&self, s: &str) -> Result<Option<TermHeader>> {
@@ -2108,7 +2010,7 @@ impl BM25 {
 
         let mut pos = 0;
         loop {
-            match node_ref.kind {
+            match node_ref.kind()? {
                 NodeKind::Leaf64 | NodeKind::Leaf256 | NodeKind::Leaf1K | NodeKind::Leaf4K => {
                     return self.with_leaf(node_ref, |leaf| {
                         for i in 0..leaf.count as usize {
@@ -2124,7 +2026,8 @@ impl BM25 {
                     })?;
                 }
                 NodeKind::Prefix => {
-                    let prefix = *self.prefixes.read().get(node_ref)?;
+                    let prefix: Prefix = self.arena.read().get(node_ref)?;
+
                     let plen = prefix.len as usize;
 
                     if b.len() - pos < plen || &b[pos..pos + plen] != prefix.bytes() {
