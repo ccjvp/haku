@@ -7,7 +7,7 @@ Requires Rust, Python 3, and curl.
 Start the server:
 
 ```sh
-# Listens on http://127.0.0.1:3000
+# Listens on http://127.0.0.1:3001
 cargo run --release
 ```
 
@@ -22,10 +22,10 @@ python3 scripts/download_wikipedia.py --limit 1000 --output wikipedia.jsonl
 python3 scripts/index_wikipedia.py wikipedia.jsonl
 
 # Index documents
-curl -X POST http://127.0.0.1:3000/ \
+curl -X POST http://127.0.0.1:3001/ \
   -H 'Content-Type: application/json' \
   -d '{"upsert_rows":[{"id":1,"name":"notes.txt","text":"something cool"}]}'
 
 # Run a query
-curl 'http://127.0.0.1:3000/query?q=something+cool'
+curl 'http://127.0.0.1:3001/query?q=something+cool'
 ```

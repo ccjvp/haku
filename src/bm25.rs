@@ -3,7 +3,7 @@ use anyhow::{Result, bail, ensure};
 use bytemuck::{CheckedBitPattern, NoUninit, bytes_of, checked::try_pod_read_unaligned};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
-use smallvec::SmallVec;
+use smallvec::{SmallVec, smallvec};
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, HashMap},
@@ -561,8 +561,10 @@ impl<T: Copy + Default, const N: usize, const B: usize> Allocator<T, N, B> {
 
     fn get_mut(&mut self, node_ref: NodeRef) -> Result<&mut T> {
         ensure!(node_ref.kind == self.kind);
+
         let buf = self.bufs.get_mut(&node_ref.buf_id).unwrap();
         ensure!(!buf.free.get(node_ref.slot as usize));
+
         buf.state = BufState::Dirty;
         Ok(buf.get_mut(node_ref.slot))
     }
@@ -754,6 +756,172 @@ impl PartialEq for ScoredDoc {
 
 impl Eq for ScoredDoc {}
 
+#[derive(Clone, Copy)]
+struct Posting {
+    pub doc_id: u64,
+    pub tf: u32,
+}
+
+impl Posting {
+    fn new(doc_id: u64, tf: u32) -> Self {
+        Self { doc_id, tf }
+    }
+}
+
+struct TokenStackFrame {
+    node_ref: NodeRef,
+    depth: usize,
+    next_index: usize,
+    path: [u8; 8],
+}
+
+struct TokenStack {
+    data: SmallVec<[TokenStackFrame; 8]>,
+}
+
+impl TokenStack {
+    fn new(node_ref: NodeRef) -> Self {
+        Self {
+            data: smallvec![TokenStackFrame {
+                node_ref,
+                depth: 0,
+                next_index: 0,
+                path: [0; 8],
+            }],
+        }
+    }
+
+    fn pop(&mut self) -> Option<TokenStackFrame> {
+        self.data.pop()
+    }
+
+    fn push(&mut self, frame: TokenStackFrame) {
+        self.data.push(frame);
+    }
+}
+
+struct TokenCursor<'a> {
+    bm25: &'a BM25,
+    info: TermInfo,
+    pub current: Option<Posting>,
+    stack: TokenStack,
+    idf: f32,
+}
+
+impl<'a> TokenCursor<'a> {
+    fn new(info: TermInfo, bm25: &'a BM25) -> Result<Self> {
+        let stack = TokenStack::new(info.postings);
+        let current = None;
+        let idf = bm25.idf(info.max_tf);
+
+        let mut cursor = Self {
+            bm25,
+            info,
+            current,
+            stack,
+            idf,
+        };
+
+        cursor.advance()?;
+        Ok(cursor)
+    }
+
+    fn next_posting(&mut self) -> Result<Option<Posting>> {
+        while let Some(mut frame) = self.stack.pop() {
+            match frame.node_ref.kind {
+                NodeKind::Inline => {
+                    ensure!(frame.depth == 0);
+
+                    let doc_id = frame.node_ref.get_inline();
+                    let posting = doc_id.map(|doc_id| Posting::new(doc_id, self.info.total_freq));
+
+                    return Ok(posting);
+                }
+                NodeKind::Prefix => {
+                    let prefix = *self.bm25.prefixes.read().get(frame.node_ref)?;
+                    let child_depth = frame.depth + prefix.len as usize;
+                    frame.path[frame.depth..child_depth].copy_from_slice(prefix.bytes());
+
+                    self.stack.push(TokenStackFrame {
+                        node_ref: prefix.child,
+                        depth: child_depth,
+                        next_index: 0,
+                        path: frame.path,
+                    });
+                }
+                NodeKind::Node256 | NodeKind::Node48 | NodeKind::Node16 | NodeKind::Node4 => {
+                    if let Some((child_ref, key, next_index)) =
+                        self.bm25.next_child(frame.node_ref, frame.next_index)?
+                    {
+                        let mut child_path = frame.path;
+                        child_path[frame.depth] = key;
+                        let child_depth = frame.depth + 1;
+
+                        frame.next_index = next_index;
+                        self.stack.push(frame);
+                        self.stack.push(TokenStackFrame {
+                            node_ref: child_ref,
+                            depth: child_depth,
+                            next_index: 0,
+                            path: child_path,
+                        });
+                    }
+                }
+                NodeKind::Leaf4K | NodeKind::Leaf1K | NodeKind::Leaf256 | NodeKind::Leaf64 => {
+                    let entry = self.bm25.with_leaf(frame.node_ref, |leaf| -> Result<_> {
+                        if frame.next_index >= leaf.count as usize {
+                            return Ok(None);
+                        }
+
+                        let header: IntegerHeader = read_block_header(leaf, frame.next_index)?;
+                        let suffix = leaf.suffix(header.offset, usize::from(header.len));
+                        let mut key = frame.path;
+
+                        ensure!(frame.depth + suffix.len() == key.len());
+                        key[frame.depth..].copy_from_slice(suffix);
+
+                        let posting = Posting::new(u64::from_be_bytes(key), header.value);
+
+                        Ok(Some((posting, leaf.count as usize)))
+                    })??;
+
+                    if let Some((posting, leaf_count)) = entry {
+                        frame.next_index += 1;
+
+                        if frame.next_index < leaf_count {
+                            self.stack.push(frame);
+                        }
+
+                        return Ok(Some(posting));
+                    }
+                }
+                NodeKind::Empty => {}
+                NodeKind::TermInfo => bail!("term info in postings tree"),
+            }
+        }
+
+        Ok(None)
+    }
+
+    // TOOO: Skip to instead of advancing to doc_id
+    fn seek(&mut self, doc_id: u64) -> Result<()> {
+        while let Some(posting) = self.current {
+            if posting.doc_id >= doc_id {
+                break;
+            }
+
+            self.advance()?;
+        }
+
+        Ok(())
+    }
+
+    fn advance(&mut self) -> Result<()> {
+        self.current = self.next_posting()?;
+        Ok(())
+    }
+}
+
 pub struct BM25 {
     io: Arc<IO>,
     header: RwLock<Header>,
@@ -812,6 +980,65 @@ impl BM25 {
     fn get_buf_id(&self) -> u32 {
         self.buf_id
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn next_child(&self, node_ref: NodeRef, index: usize) -> Result<Option<(NodeRef, u8, usize)>> {
+        let next_child = match node_ref.kind {
+            NodeKind::Node4 => {
+                let nodes = self.node4.read();
+                let node = nodes.get(node_ref)?;
+
+                if index >= node.count as usize {
+                    return Ok(None);
+                }
+
+                Some((node.children[index], node.keys[index], index + 1))
+            }
+            NodeKind::Node16 => {
+                let nodes = self.node16.read();
+                let node = nodes.get(node_ref)?;
+
+                if index >= node.count as usize {
+                    return Ok(None);
+                }
+
+                Some((node.children[index], node.keys[index], index + 1))
+            }
+            NodeKind::Node48 => {
+                let nodes = self.node48.read();
+                let node = nodes.get(node_ref)?;
+
+                for key in index..node.keys.len() {
+                    let child_index = node.keys[key];
+                    if child_index == u8::MAX {
+                        continue;
+                    }
+
+                    let child_ref = node.children[child_index as usize];
+                    return Ok(Some((child_ref, key as u8, key + 1)));
+                }
+
+                None
+            }
+            NodeKind::Node256 => {
+                let nodes = self.node256.read();
+                let node = nodes.get(node_ref)?;
+
+                for key in index..node.children.len() {
+                    let child_ref = node.children[key];
+                    if child_ref.kind == NodeKind::Empty {
+                        continue;
+                    }
+
+                    return Ok(Some((child_ref, key as u8, key + 1)));
+                }
+
+                None
+            }
+            _ => unreachable!(),
+        };
+
+        Ok(next_child)
     }
 
     fn _write(&self, _path: &str) -> Result<()> {
@@ -1435,34 +1662,46 @@ impl BM25 {
         };
 
         self.with_leaf_mut(leaf_ref, |leaf| {
-            for index in 0..leaf.count as usize {
+            let count = usize::from(leaf.count);
+
+            let mut insert_at = count;
+            for index in 0..count {
                 let header: H = read_block_header(leaf, index)?;
                 let suffix = leaf.suffix(header.offset(), usize::from(header.len()));
 
-                if suffix == lookup {
-                    let header = H::new(value, header.offset(), header.len());
-                    let start = index * header_len;
-                    let dest = start..start + header_len;
+                match lookup.cmp(suffix) {
+                    Ordering::Equal => {
+                        let header = H::new(value, header.offset(), header.len());
+                        let header_start = index * header_len;
+                        let header_range = header_start..header_start + header_len;
+                        leaf.data[header_range].copy_from_slice(bytes_of(&header));
 
-                    leaf.data[dest].copy_from_slice(bytes_of(&header));
-
-                    return Ok(true);
+                        return Ok(true);
+                    }
+                    Ordering::Less => {
+                        insert_at = index;
+                        break;
+                    }
+                    Ordering::Greater => {}
                 }
             }
 
-            let header_start = usize::from(leaf.count) * header_len;
-            let header_end = header_start + header_len;
             let suffix_end = usize::from(leaf.suffix_start);
             let Some(suffix_start) = suffix_end.checked_sub(lookup.len()) else {
                 return Ok(false);
             };
 
-            if header_end > suffix_start {
+            let old_headers_end = count * header_len;
+            let new_headers_end = old_headers_end + header_len;
+            if new_headers_end > suffix_start {
                 return Ok(false);
             }
 
             let header = H::new(value, suffix_start as u16, u16::from(lookup_len));
-
+            let header_start = insert_at * header_len;
+            let header_end = header_start + header_len;
+            let header_shift = header_start..old_headers_end;
+            leaf.data.copy_within(header_shift, header_end);
             leaf.data[header_start..header_end].copy_from_slice(bytes_of(&header));
             leaf.data[suffix_start..suffix_end].copy_from_slice(lookup);
             leaf.suffix_start = header.offset();
@@ -1918,125 +2157,83 @@ impl BM25 {
         f32::ln(header.doc_count as f32 / token_doc_count as f32)
     }
 
-    fn tf(
-        &self,
-        freqs: &mut Vec<(u64, u32)>,
-        node_ref: NodeRef,
-        path: [u8; 8],
-        pos: usize,
-    ) -> Result<()> {
-        match node_ref.kind {
-            NodeKind::Inline => bail!("inlined posting below a postings root"),
-            NodeKind::Leaf64 | NodeKind::Leaf256 | NodeKind::Leaf1K | NodeKind::Leaf4K => {
-                self.with_leaf(node_ref, |leaf| {
-                    for index in 0..leaf.count as usize {
-                        let header: IntegerHeader = read_block_header(leaf, index)?;
-                        let mut key = path;
-                        let suffix = leaf.suffix(header.offset, usize::from(header.len));
-
-                        ensure!(pos + suffix.len() == key.len(), "posting key is not a u64");
-
-                        key[pos..].copy_from_slice(suffix);
-                        freqs.push((u64::from_be_bytes(key), header.value));
-                    }
-
-                    Ok(())
-                })??
-            }
-            NodeKind::Prefix => {
-                let prefix = *self.prefixes.read().get(node_ref)?;
-                let plen = prefix.len as usize;
-
-                let mut child_path = path;
-                child_path[pos..pos + plen].copy_from_slice(prefix.bytes());
-                self.tf(freqs, prefix.child, child_path, pos + plen)?;
-            }
-            NodeKind::Node4 => {
-                let node = *self.node4.read().get(node_ref)?;
-
-                for i in 0..node.count as usize {
-                    let mut child_path = path;
-                    child_path[pos] = node.keys[i];
-                    self.tf(freqs, node.children[i], child_path, pos + 1)?;
-                }
-            }
-            NodeKind::Node16 => {
-                let node = *self.node16.read().get(node_ref)?;
-
-                for i in 0..node.count as usize {
-                    let mut child_path = path;
-                    child_path[pos] = node.keys[i];
-                    self.tf(freqs, node.children[i], child_path, pos + 1)?;
-                }
-            }
-            NodeKind::Node48 => {
-                let node = *self.node48.read().get(node_ref)?;
-
-                for key in 0..256 {
-                    let child_index = node.keys[key];
-
-                    if child_index != u8::MAX {
-                        let mut child_path = path;
-                        child_path[pos] = key as u8;
-                        self.tf(
-                            freqs,
-                            node.children[child_index as usize],
-                            child_path,
-                            pos + 1,
-                        )?;
-                    }
-                }
-            }
-            NodeKind::Node256 => {
-                let node = *self.node256.read().get(node_ref)?;
-
-                for (key, child_ref) in node.children.iter().copied().enumerate() {
-                    if child_ref.kind != NodeKind::Empty {
-                        let mut child_path = path;
-                        child_path[pos] = key as u8;
-                        self.tf(freqs, child_ref, child_path, pos + 1)?;
-                    }
-                }
-            }
-            _ => {}
-        }
-
-        Ok(())
-    }
-
     pub fn search(&self, query: &str, k: usize) -> Result<MinHeap<ScoredDoc>> {
         let started_at = Instant::now();
         let tokens = tokenize(query);
 
-        let mut scores = BTreeMap::new();
-        for (token, _) in tokens {
-            let Some(info) = self.get_term_info(&token)? else {
-                continue;
-            };
-
-            let mut tfs = vec![];
-            match info.postings.get_inline() {
-                Some(doc_id) => tfs.push((doc_id, info.total_freq)),
-                None => self.tf(&mut tfs, info.postings, [0u8; 8], 0)?,
-            }
-
-            let idf = self.idf(info.doc_count);
-
-            for (doc_id, tf) in tfs {
-                let tf_idf = tf as f32 * idf;
-                *scores.entry(doc_id).or_insert(0.0) += tf_idf;
+        let mut cursors = SmallVec::<[TokenCursor; 4]>::new();
+        for (token, _) in &tokens {
+            if let Some(info) = self.get_term_info(token)? {
+                cursors.push(TokenCursor::new(info, self)?);
             }
         }
 
-        let mut out = MinHeap::new(k.min(scores.len()));
-        for (doc_id, score) in scores {
-            out.push(ScoredDoc::new(doc_id, score));
+        let mut hits: MinHeap<ScoredDoc> = MinHeap::new(k);
+
+        loop {
+            cursors.sort_by_key(|cursor| cursor.current.map(|posting| posting.doc_id));
+
+            let min = if hits.len() == k {
+                hits.peek().map_or(0.0, |doc| doc.score)
+            } else {
+                f32::NEG_INFINITY
+            };
+
+            let mut max_sum = 0.0;
+            let mut pivot: Option<u64> = None;
+            for cursor in &cursors {
+                let Some(posting) = cursor.current else {
+                    continue;
+                };
+
+                max_sum += cursor.info.max_tf as f32 * cursor.idf;
+                if max_sum > min {
+                    pivot = Some(posting.doc_id);
+                    break;
+                }
+            }
+
+            let Some(pivot) = pivot else {
+                break;
+            };
+
+            let mut did_seek = false;
+            for cursor in &mut cursors {
+                let Some(posting) = cursor.current else {
+                    continue;
+                };
+
+                if posting.doc_id < pivot {
+                    cursor.seek(pivot)?;
+                    did_seek = true;
+                }
+            }
+
+            if did_seek {
+                continue;
+            }
+
+            let mut score = 0.0;
+            for cursor in &mut cursors {
+                let Some(posting) = cursor.current else {
+                    continue;
+                };
+
+                if posting.doc_id != pivot {
+                    break;
+                }
+
+                score += posting.tf as f32 * cursor.idf;
+                cursor.advance()?;
+            }
+
+            hits.push(ScoredDoc::new(pivot, score));
         }
 
         let elapsed_micros = started_at.elapsed().as_micros();
         tracing::info!(elapsed_micros, query, "Search");
 
-        Ok(out)
+        Ok(hits)
     }
 
     fn get_root(&self, key: &str) -> Result<NodeRef> {

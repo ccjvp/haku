@@ -9,7 +9,7 @@ use smallvec::SmallVec;
 use std::{convert::Infallible, net::SocketAddr, sync::Arc};
 
 pub async fn serve(io: Arc<IO>, args: Arc<Args>, bm25: Arc<BM25>) -> anyhow::Result<()> {
-    let address = SocketAddr::from(([127, 0, 0, 1], 3000));
+    let address = SocketAddr::from(([127, 0, 0, 1], 3001));
 
     let make_service = service::make_service_fn(move |_| {
         let args = args.clone();

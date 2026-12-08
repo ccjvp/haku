@@ -11,7 +11,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input", help="JSONL file produced by download_wikipedia.py")
     parser.add_argument(
-        "--server", default="http://127.0.0.1:3000", help="Haku server base URL"
+        "--server", default="http://127.0.0.1:3001", help="Haku server base URL"
     )
     parser.add_argument("--limit", type=int, help="maximum number of articles to post")
     parser.add_argument("--retries", type=int, default=3)
