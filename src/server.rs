@@ -1,6 +1,7 @@
 use haku::Args;
 use haku::BM25;
 use haku::IO;
+use haku::update::update;
 use haku::wal;
 use haku::wal::WalDoc;
 use hyper::Method;
@@ -56,8 +57,17 @@ async fn handle_post(
     args: Arc<Args>,
     request: Request<Body>,
 ) -> Result<Response<Body>, Infallible> {
-    if request.uri().path() != "/" {
-        return Ok(response(StatusCode::NOT_FOUND));
+    match request.uri().path() {
+        "/update" => {
+            tokio::spawn(async move {
+                if let Err(error) = update(&args).await {
+                    tracing::error!(%error, "failed to update index");
+                }
+            });
+            return Ok(response(StatusCode::ACCEPTED));
+        }
+        "/" => {}
+        _ => return Ok(response(StatusCode::NOT_FOUND)),
     }
 
     let content_type = request

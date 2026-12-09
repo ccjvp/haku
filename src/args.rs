@@ -50,4 +50,6 @@ pub struct Args {
     pub cache_dir: Location,
     #[arg(long, default_value_t = 32, value_parser = positive_usize)]
     pub max_http_requests: usize,
+    #[arg(long, default_value_t = 65536, value_parser = positive_usize)]
+    pub max_page_cache_pages: usize,
 }

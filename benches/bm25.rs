@@ -58,12 +58,14 @@ fn bench(c: &mut Criterion) {
                     ]);
 
                     let io = Arc::new(IO::new(&args));
-                    let index = runtime.block_on(BM25::open(io.clone(), &args)).unwrap();
+                    let mut index = runtime
+                        .block_on(BM25::open(io.clone(), &args, true))
+                        .unwrap();
 
                     let started = Instant::now();
                     runtime.block_on(async {
                         for (id, doc) in docs.iter().enumerate() {
-                            index.add(id as u64, black_box(doc)).await.unwrap();
+                            index.add(id as u32, black_box(doc)).await.unwrap();
                         }
                     });
                     elapsed += started.elapsed();

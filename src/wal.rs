@@ -6,7 +6,7 @@ use tokio::sync::Mutex;
 
 #[derive(Serialize, Deserialize)]
 pub struct WalDoc {
-    pub id: u64,
+    pub id: u32,
     pub text: String,
     #[serde(flatten)]
     pub fields: serde_json::Map<String, serde_json::Value>,
@@ -17,12 +17,12 @@ pub async fn read_doc(io: &IO, loc: &Location) -> Result<WalDoc> {
     Ok(serde_json::from_slice(&bytes)?)
 }
 
-pub async fn read_document(io: &IO, wal_loc: &Location, id: u64) -> Result<WalDoc> {
+pub async fn read_document(io: &IO, wal_loc: &Location, id: u32) -> Result<WalDoc> {
     let loc = wal_loc.join(&id.to_string())?;
     read_doc(io, &loc).await
 }
 
-pub async fn read_sequence(io: &IO, wal_loc: &Location, name: &str) -> Result<u64> {
+pub async fn read_sequence(io: &IO, wal_loc: &Location, name: &str) -> Result<u32> {
     let loc = wal_loc.join(name)?;
     let bytes = match io.get_uncached(&loc).await {
         Ok(bytes) => bytes,
@@ -35,7 +35,7 @@ pub async fn read_sequence(io: &IO, wal_loc: &Location, name: &str) -> Result<u6
     Ok(str::from_utf8(&bytes)?.trim().parse()?)
 }
 
-pub async fn write_sequence(io: &IO, wal_loc: &Location, name: &str, sequence: u64) -> Result<()> {
+pub async fn write_sequence(io: &IO, wal_loc: &Location, name: &str, sequence: u32) -> Result<()> {
     let loc = wal_loc.join(name)?;
     let s = sequence.to_string();
     let bytes = s.as_bytes();
