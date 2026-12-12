@@ -189,7 +189,7 @@ impl<'a> TokenCursor<'a> {
     fn new(info: TermInfo, bm25: &'a BM25) -> Result<Self> {
         let stack = TokenStack::new(info.postings);
         let current = None;
-        let idf = bm25.idf(info.max_tf);
+        let idf = bm25.idf(info.doc_count);
 
         let mut cursor = Self {
             bm25,
@@ -203,8 +203,15 @@ impl<'a> TokenCursor<'a> {
         Ok(cursor)
     }
 
-    fn next_posting(&mut self) -> Result<Option<Posting>> {
+    fn next(&mut self, target: Option<[u8; 4]>) -> Result<Option<Posting>> {
         while let Some(mut frame) = self.stack.pop() {
+            // Skips subtrees but the returned posting can still be smaller than `target`
+            if let Some(target) = target {
+                if frame.path[..frame.depth] < target[..frame.depth] {
+                    continue;
+                }
+            }
+
             match frame.node_ref.kind()? {
                 NodeKind::Inline => {
                     ensure!(frame.depth == 0);
@@ -281,21 +288,22 @@ impl<'a> TokenCursor<'a> {
         Ok(None)
     }
 
-    // TOOO: Skip to instead of advancing to doc_id
     fn seek(&mut self, doc_id: u32) -> Result<()> {
+        let target = doc_id.to_be_bytes();
+
         while let Some(posting) = self.current {
             if posting.doc_id >= doc_id {
                 break;
             }
 
-            self.advance()?;
+            self.current = self.next(Some(target))?;
         }
 
         Ok(())
     }
 
     fn advance(&mut self) -> Result<()> {
-        self.current = self.next_posting()?;
+        self.current = self.next(None)?;
         Ok(())
     }
 }
