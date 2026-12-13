@@ -6,6 +6,9 @@ use serde::{Deserialize, Serialize};
 use smallvec::{SmallVec, smallvec};
 use std::{cmp::Ordering, collections::BTreeMap, sync::Arc, time::Instant};
 
+const BM25_K1: f32 = 1.2;
+const BM25_B: f32 = 0.75;
+
 //Terms are UTF-8 words which never contain a NUL byte
 const TERM_SENTINEL: u8 = 0;
 
@@ -181,26 +184,33 @@ struct TokenCursor<'a> {
     bm25: &'a BM25,
     info: TermInfo,
     pub current: Option<Posting>,
+    leaf: Option<(NodeRef, Page)>,
     stack: TokenStack,
-    idf: f32,
+    ceiling: f32,
 }
 
 impl<'a> TokenCursor<'a> {
     fn new(info: TermInfo, bm25: &'a BM25) -> Result<Self> {
         let stack = TokenStack::new(info.postings);
         let current = None;
-        let idf = bm25.idf(info.doc_count);
+        let ceiling = bm25.idf(info.doc_count) * (BM25_K1 + 1.0);
 
         let mut cursor = Self {
             bm25,
             info,
             current,
+            leaf: None,
             stack,
-            idf,
+            ceiling,
         };
 
         cursor.advance()?;
         Ok(cursor)
+    }
+
+    fn score(&self, tf: u32, doc_norm: f32) -> f32 {
+        let tf = tf as f32;
+        self.ceiling * (tf / (tf + doc_norm))
     }
 
     fn next(&mut self, target: Option<[u8; 4]>) -> Result<Option<Posting>> {
@@ -208,6 +218,11 @@ impl<'a> TokenCursor<'a> {
             // Skips subtrees but the returned posting can still be smaller than `target`
             if let Some(target) = target {
                 if frame.path[..frame.depth] < target[..frame.depth] {
+                    if let Some((leaf_ref, _)) = self.leaf {
+                        if leaf_ref == frame.node_ref {
+                            self.leaf = None;
+                        }
+                    }
                     continue;
                 }
             }
@@ -253,12 +268,42 @@ impl<'a> TokenCursor<'a> {
                     }
                 }
                 NodeKind::Leaf4K | NodeKind::Leaf1K | NodeKind::Leaf256 | NodeKind::Leaf64 => {
-                    let entry = self.bm25.with_leaf(frame.node_ref, |leaf| -> Result<_> {
-                        if frame.next_index >= leaf.count as usize {
+                    let cached_ref = self.leaf.as_ref().map(|(leaf_ref, _)| *leaf_ref);
+                    if cached_ref != Some(frame.node_ref) {
+                        let page = self.bm25.arena.get_page(frame.node_ref)?;
+                        self.leaf = Some((frame.node_ref, page));
+                    }
+
+                    let (leaf_ref, page) = self.leaf.as_ref().unwrap();
+                    let read_next = |leaf: &BlockLeaf<[u8]>| -> Result<_> {
+                        let count = usize::from(leaf.count);
+                        let mut index = frame.next_index;
+
+                        // Find the next suffix >= target_suffix.
+                        if let Some(target) = target {
+                            if frame.path[..frame.depth] == target[..frame.depth] {
+                                let target_suffix = &target[frame.depth..];
+                                let mut end = count;
+
+                                while index < end {
+                                    let mid = index + (end - index) / 2;
+                                    let header: IntegerHeader = read_block_header(leaf, mid)?;
+                                    let suffix = leaf.suffix(header.offset, header.len as usize);
+
+                                    if suffix < target_suffix {
+                                        index = mid + 1;
+                                    } else {
+                                        end = mid;
+                                    }
+                                }
+                            }
+                        }
+
+                        if index >= count {
                             return Ok(None);
                         }
 
-                        let header: IntegerHeader = read_block_header(leaf, frame.next_index)?;
+                        let header: IntegerHeader = read_block_header(leaf, index)?;
                         let suffix = leaf.suffix(header.offset, usize::from(header.len));
 
                         let mut bytes = frame.path;
@@ -267,18 +312,22 @@ impl<'a> TokenCursor<'a> {
 
                         let doc_id = u32::from_be_bytes(bytes);
                         let posting = Posting::new(doc_id, header.value);
-                        Ok(Some((posting, leaf.count as usize)))
-                    })?;
+                        Ok(Some((posting, index + 1, count)))
+                    };
 
-                    if let Some((posting, leaf_count)) = entry {
-                        frame.next_index += 1;
+                    let entry = self.bm25.with_leaf_on(*leaf_ref, page, read_next)?;
+                    if let Some((posting, next_index, leaf_count)) = entry {
+                        frame.next_index = next_index;
 
                         if frame.next_index < leaf_count {
                             self.stack.push(frame);
+                        } else {
+                            self.leaf = None;
                         }
 
                         return Ok(Some(posting));
                     }
+                    self.leaf = None;
                 }
                 NodeKind::Empty => {}
                 NodeKind::TermInfo => bail!("term info in postings tree"),
@@ -589,11 +638,29 @@ impl BM25 {
         node_ref: NodeRef,
         f: impl FnOnce(&UnsizedLeaf) -> Result<R>,
     ) -> Result<R> {
+        let page = self.arena.get_page(node_ref)?;
+        self.with_leaf_on(node_ref, &page, f)
+    }
+
+    fn with_leaf_on<R>(
+        &self,
+        node_ref: NodeRef,
+        page: &Page,
+        f: impl FnOnce(&UnsizedLeaf) -> Result<R>,
+    ) -> Result<R> {
         match node_ref.kind()? {
-            NodeKind::Leaf64 => self.arena.with_ref(node_ref, |leaf: &Leaf64| f(leaf)),
-            NodeKind::Leaf256 => self.arena.with_ref(node_ref, |leaf: &Leaf256| f(leaf)),
-            NodeKind::Leaf1K => self.arena.with_ref(node_ref, |leaf: &Leaf1K| f(leaf)),
-            NodeKind::Leaf4K => self.arena.with_ref(node_ref, |leaf: &Leaf4K| f(leaf)),
+            NodeKind::Leaf64 => self
+                .arena
+                .with_ref_on(node_ref, page, |leaf: &Leaf64| f(leaf)),
+            NodeKind::Leaf256 => self
+                .arena
+                .with_ref_on(node_ref, page, |leaf: &Leaf256| f(leaf)),
+            NodeKind::Leaf1K => self
+                .arena
+                .with_ref_on(node_ref, page, |leaf: &Leaf1K| f(leaf)),
+            NodeKind::Leaf4K => self
+                .arena
+                .with_ref_on(node_ref, page, |leaf: &Leaf4K| f(leaf)),
             _ => unreachable!(),
         }
     }
@@ -1148,6 +1215,58 @@ impl BM25 {
         Ok(())
     }
 
+    fn get_doc_length(&self, mut node_ref: NodeRef, doc_id: u32) -> Result<u32> {
+        let doc_id_bytes = doc_id.to_be_bytes();
+        let mut suffix = doc_id_bytes.as_slice();
+
+        loop {
+            match node_ref.kind()? {
+                NodeKind::Prefix => {
+                    let prefix: Prefix = self.arena.get(node_ref)?;
+                    let Some(rest) = suffix.strip_prefix(prefix.bytes()) else {
+                        break;
+                    };
+
+                    suffix = rest;
+                    node_ref = prefix.child;
+                }
+                NodeKind::Node4 | NodeKind::Node16 | NodeKind::Node48 | NodeKind::Node256 => {
+                    let Some((&key, rest)) = suffix.split_first() else {
+                        break;
+                    };
+
+                    let edge = Edge::new(node_ref, key);
+                    let Some(child_ref) = self.child_for(edge)? else {
+                        break;
+                    };
+
+                    suffix = rest;
+                    node_ref = child_ref;
+                }
+                NodeKind::Leaf64 | NodeKind::Leaf256 | NodeKind::Leaf1K | NodeKind::Leaf4K => {
+                    return self.with_leaf(node_ref, |leaf| {
+                        let (mut start, mut end) = (0, usize::from(leaf.count));
+                        while start < end {
+                            let mid = start + (end - start) / 2;
+                            let header: IntegerHeader = read_block_header(leaf, mid)?;
+                            let entry_suffix = leaf.suffix(header.offset, usize::from(header.len));
+                            match entry_suffix.cmp(suffix) {
+                                Ordering::Less => start = mid + 1,
+                                Ordering::Greater => end = mid,
+                                Ordering::Equal => return Ok(header.value),
+                            }
+                        }
+
+                        bail!("missing document length for doc ID {doc_id}");
+                    });
+                }
+                _ => break,
+            }
+        }
+
+        bail!("missing document length for doc ID {doc_id}");
+    }
+
     async fn set_doc_length(&mut self, doc_id: u32, len: u32) -> Result<()> {
         let old_root = self.get_root("docs")?;
         let doc_id_bytes = &doc_id.to_be_bytes();
@@ -1365,80 +1484,96 @@ impl BM25 {
     }
 
     fn idf(&self, token_doc_count: u32) -> f32 {
-        f32::ln(self.doc_count as f32 / token_doc_count as f32)
+        let doc_count = f64::from(self.doc_count);
+        let doc_freq = f64::from(token_doc_count);
+        ((doc_count - doc_freq + 0.5) / (doc_freq + 0.5)).ln_1p() as f32
     }
 
     pub fn search(&self, query: &str, k: usize) -> Result<MinHeap<ScoredDoc>> {
+        let mut hits = MinHeap::new(k);
+        if k == 0 || self.doc_count == 0 || self.token_count == 0 {
+            return Ok(hits);
+        }
+
         let started_at = Instant::now();
         let tokens = tokenize(query);
+        let docs_root = self.get_root("docs")?;
+        let avg_doc_len = self.token_count as f32 / self.doc_count as f32;
+        let doc_length_weight = BM25_K1 * BM25_B / avg_doc_len;
+        let base_doc_norm = BM25_K1 * (1.0 - BM25_B);
 
-        let mut cursors = SmallVec::<[TokenCursor; 4]>::new();
+        let mut cursors = SmallVec::<[TokenCursor; 8]>::new();
         for (token, _) in &tokens {
             if let Some(info) = self.get_term_info(token)? {
                 cursors.push(TokenCursor::new(info, self)?);
             }
         }
 
-        let mut hits: MinHeap<ScoredDoc> = MinHeap::new(k);
+        cursors.sort_unstable_by(|a, b| a.ceiling.total_cmp(&b.ceiling));
 
+        let mut cumulative_ceilings: SmallVec<[f32; 9]> = smallvec![0.0];
+        let mut running_ceiling = 0.0;
+        for cursor in &cursors {
+            running_ceiling += cursor.ceiling;
+            cumulative_ceilings.push(running_ceiling);
+        }
+
+        let mut pivot = 0;
         loop {
-            cursors.sort_by_key(|cursor| cursor.current.map(|posting| posting.doc_id));
-
-            let min = if hits.len() == k {
+            let heap_min = if hits.len() == k {
                 hits.peek().map_or(0.0, |doc| doc.score)
             } else {
                 f32::NEG_INFINITY
             };
 
-            let mut max_sum = 0.0;
-            let mut pivot: Option<u32> = None;
-            for cursor in &cursors {
-                let Some(posting) = cursor.current else {
-                    continue;
-                };
-
-                max_sum += cursor.info.max_tf as f32 * cursor.idf;
-                if max_sum > min {
-                    pivot = Some(posting.doc_id);
-                    break;
-                }
+            while pivot < cursors.len() && cumulative_ceilings[pivot + 1] <= heap_min {
+                pivot += 1;
             }
 
-            let Some(pivot) = pivot else {
+            let essentail_doc_ids = cursors[pivot..]
+                .iter()
+                .flat_map(|c| c.current.map(|c| c.doc_id));
+
+            let Some(doc_id) = essentail_doc_ids.min() else {
                 break;
             };
 
-            let mut did_seek = false;
-            for cursor in &mut cursors {
+            let doc_norm = if BM25_B == 0.0 {
+                base_doc_norm
+            } else {
+                let doc_len = self.get_doc_length(docs_root, doc_id)? as f32;
+                base_doc_norm + doc_length_weight * doc_len
+            };
+
+            let mut score = 0.0;
+            for cursor in &mut cursors[pivot..] {
                 let Some(posting) = cursor.current else {
                     continue;
                 };
 
-                if posting.doc_id < pivot {
-                    cursor.seek(pivot)?;
-                    did_seek = true;
+                if posting.doc_id == doc_id {
+                    score += cursor.score(posting.tf, doc_norm);
+                    cursor.advance()?;
                 }
             }
 
-            if did_seek {
-                continue;
-            }
-
-            let mut score = 0.0;
-            for cursor in &mut cursors {
-                let Some(posting) = cursor.current else {
-                    continue;
-                };
-
-                if posting.doc_id != pivot {
+            for index in (0..pivot).rev() {
+                let remaining_ceiling = cumulative_ceilings[index + 1];
+                if score + remaining_ceiling < heap_min {
                     break;
                 }
 
-                score += posting.tf as f32 * cursor.idf;
-                cursor.advance()?;
+                let cursor = &mut cursors[index];
+                cursor.seek(doc_id)?;
+
+                if let Some(posting) = cursor.current {
+                    if posting.doc_id == doc_id {
+                        score += cursor.score(posting.tf, doc_norm);
+                    }
+                }
             }
 
-            hits.push(ScoredDoc::new(pivot, score));
+            hits.push(ScoredDoc::new(doc_id, score));
         }
 
         let elapsed_ms = started_at.elapsed().as_millis();

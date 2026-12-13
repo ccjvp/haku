@@ -28,7 +28,7 @@ const PAGE_SIZE: usize = 64 * 1024;
 const PAGE_SIZE_U32: u32 = PAGE_SIZE as u32;
 
 type PageKey = (u32, u32);
-type Page = Arc<Box<[u32]>>;
+pub type Page = Arc<Box<[u32]>>;
 type Pages = Cache<PageKey, Page, PageWeighter>;
 
 #[derive(Clone, Copy)]
@@ -58,6 +58,7 @@ pub struct PageArena {
     args: Args,
     io: Arc<IO>,
     pages: Pages,
+    for_update: bool,
     next_page_id: AtomicU32,
     current: Mutex<Current>,
 }
@@ -74,6 +75,7 @@ impl PageArena {
                     for_update: for_update,
                 },
             ),
+            for_update,
             next_page_id: AtomicU32::new(0),
             current: Mutex::new(BTreeMap::new()),
         }
@@ -119,6 +121,7 @@ impl PageArena {
     }
 
     pub fn push<T: NodeLayout>(&self, node: &T, generation: u32) -> Result<NodeRef> {
+        ensure!(self.for_update);
         ensure!(align_of::<T>() <= align_of::<u32>());
 
         let kind = T::KIND;
@@ -132,25 +135,15 @@ impl PageArena {
 
             if end <= PAGE_SIZE_U32 {
                 let key = (generation, *page_id);
-                self.ensure_page(key)?;
-
                 let slot = u16::try_from(*offset / size)?;
-                let result = self.pages.entry(&key, None, |_, entry| {
-                    let page = Arc::get_mut(entry).unwrap();
+
+                return self.with_page_mut(key, |page| {
                     let bytes = bytemuck::cast_slice_mut(page);
-                    let byte_range = (*offset as usize)..(end as usize);
-                    bytes[byte_range].copy_from_slice(data);
+                    bytes[*offset as usize..end as usize].copy_from_slice(data);
 
                     *offset = end;
-                    let node_ref = NodeRef::new(kind, *page_id, generation, slot);
-                    EntryAction::Retain(Ok(node_ref))
+                    Ok(NodeRef::new(kind, *page_id, generation, slot))
                 });
-
-                let EntryResult::Retained(result) = result else {
-                    bail!("node {key:?} not found")
-                };
-
-                return result;
             }
         }
 
@@ -182,24 +175,26 @@ impl PageArena {
         f: impl FnOnce(&mut T) -> Result<R>,
     ) -> Result<R> {
         let range = self.slot_range::<T>(node_ref)?;
-        self.ensure_node_page(node_ref)?;
 
-        let key = page_key(node_ref);
-        let result = self.pages.entry(&key, None, |_, entry| {
-            let page = Arc::get_mut(entry).unwrap();
+        self.with_page_mut(page_key(node_ref), |page| {
             let bytes = bytemuck::cast_slice_mut(page);
+            let Ok(node) = try_from_bytes_mut(&mut bytes[range]) else {
+                bail!("Invalid node")
+            };
 
-            match try_from_bytes_mut(&mut bytes[range]) {
-                Ok(node) => EntryAction::Retain(f(node)),
-                Err(error) => EntryAction::Retain(Err(anyhow!("invalid node: {error:?}"))),
-            }
-        });
+            f(node)
+        })
+    }
 
-        let EntryResult::Retained(result) = result else {
-            bail!("page {key:?} not found")
-        };
+    pub fn get_page(&self, node_ref: NodeRef) -> Result<Page> {
+        let key = page_key(node_ref);
+        if let Some(page) = self.pages.get(&key) {
+            return Ok(page);
+        }
 
-        result
+        let page = self.load_page(key)?;
+        self.pages.insert(key, page.clone());
+        Ok(page)
     }
 
     pub fn get<T: NodeLayout>(&self, node_ref: NodeRef) -> Result<T> {
@@ -212,39 +207,65 @@ impl PageArena {
         f: impl FnOnce(&T) -> Result<R>,
     ) -> Result<R> {
         let range = self.slot_range::<T>(node_ref)?;
-        self.ensure_node_page(node_ref)?;
+        let page = self.get_page(node_ref)?;
+        Self::with_ref_at(&page, range, f)
+    }
 
-        let key = page_key(node_ref);
-        let result = self.pages.entry(&key, None, |_, entry| {
-            let bytes = bytemuck::cast_slice(&**entry);
-            let Ok(node) = try_from_bytes(&bytes[range]) else {
-                return EntryAction::Retain(Err(anyhow!("invalid node")));
-            };
+    pub fn with_ref_on<T: NodeLayout, R>(
+        &self,
+        node_ref: NodeRef,
+        page: &Page,
+        f: impl FnOnce(&T) -> Result<R>,
+    ) -> Result<R> {
+        let range = self.slot_range::<T>(node_ref)?;
+        Self::with_ref_at(page, range, f)
+    }
 
-            EntryAction::Retain(f(node))
-        });
-
-        let EntryResult::Retained(result) = result else {
-            bail!("page {key:?} not found")
+    fn with_ref_at<T: NodeLayout, R>(
+        page: &Page,
+        range: std::ops::Range<usize>,
+        f: impl FnOnce(&T) -> Result<R>,
+    ) -> Result<R> {
+        let bytes = bytemuck::cast_slice(page.as_ref().as_ref());
+        let Ok(node) = try_from_bytes(&bytes[range]) else {
+            bail!("Invalid node")
         };
 
-        result
+        return f(node);
     }
 
     fn make_page() -> Box<[u32]> {
         vec![0u32; PAGE_SIZE / size_of::<u32>()].into_boxed_slice()
     }
 
-    fn ensure_node_page(&self, node_ref: NodeRef) -> Result<()> {
-        self.ensure_page(page_key(node_ref))
+    fn with_page_mut<R>(&self, key: PageKey, f: impl FnOnce(&mut [u32]) -> Result<R>) -> Result<R> {
+        ensure!(self.for_update);
+
+        let mut f = Some(f);
+        let mut attempted_load = false;
+
+        loop {
+            let result = self.pages.entry(&key, None, |_, entry| {
+                let Some(page) = Arc::get_mut(entry) else {
+                    return EntryAction::Retain(Err(anyhow!("page {key:?} is shared")));
+                };
+
+                let f = f.take().unwrap();
+                EntryAction::Retain(f(page.as_mut()))
+            });
+
+            match result {
+                EntryResult::Retained(result) => return result,
+                EntryResult::Vacant(guard) if !attempted_load => {
+                    attempted_load = true;
+                    let _ = guard.insert(self.load_page(key)?);
+                }
+                _ => bail!("page {key:?} not found"),
+            }
+        }
     }
 
-    fn ensure_page(&self, key: PageKey) -> Result<()> {
-        if self.pages.contains_key(&key) {
-            return Ok(());
-        }
-
-        // TODO: Async
+    fn load_page(&self, key: PageKey) -> Result<Arc<Box<[u32]>>> {
         let runtime = tokio::runtime::Handle::current();
         let index_dir = self.args.index_dir.clone();
         let page_path = get_page_path(&index_dir, key)?;
@@ -255,9 +276,6 @@ impl PageArena {
         let mut page = Self::make_page();
         bytemuck::cast_slice_mut(&mut page).copy_from_slice(&bytes);
 
-        let page_result: Result<_> = Ok(Arc::new(page));
-        self.pages.get_or_insert_with(&key, || page_result)?;
-
-        Ok(())
+        Ok(Arc::new(page))
     }
 }
