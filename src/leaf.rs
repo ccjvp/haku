@@ -8,7 +8,7 @@ use smallvec::SmallVec;
 
 #[derive(Clone, Copy, Debug, CheckedBitPattern, NoUninit)]
 #[repr(C)]
-pub struct IntegerHeader {
+pub struct IntegerItem {
     pub value: u32,
     pub offset: u16,
     pub len: u16,
@@ -26,7 +26,7 @@ pub trait BlockHeader: CheckedBitPattern + NoUninit {
     fn set_suffix(&mut self, offset: u16, len: u16);
 }
 
-impl BlockHeader for IntegerHeader {
+impl BlockHeader for IntegerItem {
     type Value = u32;
 
     fn new(value: u32, offset: u16, len: u16) -> Self {
@@ -53,13 +53,13 @@ impl BlockHeader for IntegerHeader {
 
 #[derive(Clone, Copy, Debug, CheckedBitPattern, NoUninit)]
 #[repr(C)]
-pub struct TermHeader {
+pub struct TermItem {
     pub info: NodeRef,
     pub offset: u16,
     pub len: u16,
 }
 
-impl BlockHeader for TermHeader {
+impl BlockHeader for TermItem {
     type Value = NodeRef;
 
     fn new(info: NodeRef, offset: u16, len: u16) -> Self {

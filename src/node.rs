@@ -159,9 +159,14 @@ impl Node4 {
     pub fn insert_child(&mut self, key: u8, child: NodeRef) -> Result<()> {
         let count = self.count as usize;
         ensure!(count < self.keys.len());
-        ensure!(self.child_for(key).is_none());
-        self.keys[count] = key;
-        self.children[count] = child;
+
+        let slot = self.keys[..count].partition_point(|&k| k < key);
+        ensure!(slot == count || self.keys[slot] != key);
+
+        self.keys.copy_within(slot..count, slot + 1);
+        self.children.copy_within(slot..count, slot + 1);
+        self.keys[slot] = key;
+        self.children[slot] = child;
         self.count += 1;
         Ok(())
     }
@@ -207,12 +212,15 @@ impl Node16 {
 
     pub fn insert_child(&mut self, key: u8, child: NodeRef) -> Result<()> {
         let count = self.count as usize;
-
         ensure!(count < self.keys.len());
-        ensure!(self.child_for(key).is_none());
 
-        self.keys[count] = key;
-        self.children[count] = child;
+        let slot = self.keys[..count].partition_point(|&k| k < key);
+        ensure!(slot == count || self.keys[slot] != key);
+
+        self.keys.copy_within(slot..count, slot + 1);
+        self.children.copy_within(slot..count, slot + 1);
+        self.keys[slot] = key;
+        self.children[slot] = child;
         self.count += 1;
 
         Ok(())
@@ -310,7 +318,6 @@ impl Node256 {
 
     pub fn insert_child(&mut self, key: u8, child: NodeRef) -> Result<()> {
         let slot = key as usize;
-
         ensure!(self.children[slot].is_kind(NodeKind::Empty));
 
         self.children[slot] = child;

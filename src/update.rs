@@ -2,7 +2,7 @@ use crate::{
     Args, BM25, IO,
     allocator::get_page_path,
     bm25::IndexHeader,
-    leaf::{BlockLeaf, Leaf1K, Leaf4K, Leaf64, Leaf256, TermHeader, read_block_header},
+    leaf::{BlockLeaf, Leaf1K, Leaf4K, Leaf64, Leaf256, TermItem, read_block_header},
     node::{Node4, Node16, Node48, Node256, NodeKind, NodeRef, Prefix, TermInfo},
     wal,
 };
@@ -193,7 +193,7 @@ impl CompactFrame {
                             return Ok(None);
                         }
 
-                        let header: TermHeader = read_block_header(leaf, index)?;
+                        let header: TermItem = read_block_header(leaf, index)?;
                         self.next_index = index + 1;
                         Ok(Some(Self::new(header.info, LeafKind::Term, None)))
                     }),
@@ -205,10 +205,10 @@ impl CompactFrame {
 
     fn replace_term_headers(&self, leaf: &mut BlockLeaf<[u8]>) -> Result<()> {
         for (index, &(child_ref, _)) in self.children.iter().enumerate() {
-            let mut header: TermHeader = read_block_header(leaf, index)?;
+            let mut header: TermItem = read_block_header(leaf, index)?;
             header.info = child_ref;
 
-            let header_len = size_of::<TermHeader>();
+            let header_len = size_of::<TermItem>();
             let header_start = index * header_len;
             leaf.data[header_start..header_start + header_len]
                 .copy_from_slice(bytemuck::bytes_of(&header));

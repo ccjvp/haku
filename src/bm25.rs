@@ -287,7 +287,7 @@ impl<'a> TokenCursor<'a> {
 
                                 while index < end {
                                     let mid = index + (end - index) / 2;
-                                    let header: IntegerHeader = read_block_header(leaf, mid)?;
+                                    let header: IntegerItem = read_block_header(leaf, mid)?;
                                     let suffix = leaf.suffix(header.offset, header.len as usize);
 
                                     if suffix < target_suffix {
@@ -303,7 +303,7 @@ impl<'a> TokenCursor<'a> {
                             return Ok(None);
                         }
 
-                        let header: IntegerHeader = read_block_header(leaf, index)?;
+                        let header: IntegerItem = read_block_header(leaf, index)?;
                         let suffix = leaf.suffix(header.offset, usize::from(header.len));
 
                         let mut bytes = frame.path;
@@ -680,6 +680,7 @@ impl BM25 {
     }
 
     fn branch_from_blocks(&self, children: SmallVec<[(u8, NodeRef); 4]>) -> Result<NodeRef> {
+        debug_assert!(children.is_sorted_by_key(|&(key, _)| key));
         let count = children.len();
 
         // A single partition is a prefix
@@ -842,7 +843,7 @@ impl BM25 {
         let info_ref = match existing_term {
             Some((_, header)) => {
                 let info_ref = self.make_writable(header.info)?;
-                ensure!(self.set_block_value::<TermHeader>(leaf_ref, suffix, info_ref)?);
+                ensure!(self.set_block_value::<TermItem>(leaf_ref, suffix, info_ref)?);
                 info_ref
             }
             None => match self.insert_term(leaf_ref, suffix, insert_at)? {
@@ -871,11 +872,11 @@ impl BM25 {
         &self,
         leaf: &UnsizedLeaf,
         lookup: &[u8],
-    ) -> Result<(Option<(usize, TermHeader)>, usize)> {
+    ) -> Result<(Option<(usize, TermItem)>, usize)> {
         let mut insert_at = leaf.count as usize;
 
         for index in 0..leaf.count as usize {
-            let header: TermHeader = read_block_header(leaf, index)?;
+            let header: TermItem = read_block_header(leaf, index)?;
             let suffix = leaf.suffix(header.offset, header.len as usize);
 
             match lookup.cmp(suffix) {
@@ -898,7 +899,7 @@ impl BM25 {
         suffix: &[u8],
         insert_at: usize,
     ) -> Result<Option<NodeRef>> {
-        let header_len = size_of::<TermHeader>();
+        let header_len = size_of::<TermItem>();
 
         let Some((count, suffix_start, suffix_end)) = self.with_leaf(leaf_ref, |leaf| {
             let count = leaf.count as usize;
@@ -919,7 +920,7 @@ impl BM25 {
         };
 
         let info = self.arena.push(&TermInfo::default(), self.generation)?;
-        let header = TermHeader::new(info, suffix_start as u16, suffix.len() as u16);
+        let header = TermItem::new(info, suffix_start as u16, suffix.len() as u16);
 
         self.with_leaf_mut(leaf_ref, |leaf| {
             leaf.data[suffix_start..suffix_end].copy_from_slice(suffix);
@@ -1014,7 +1015,7 @@ impl BM25 {
 
     fn set_value(&self, root: NodeRef, bytes: &[u8], value: FieldValue) -> Result<NodeRef> {
         match value {
-            FieldValue::Int(value) => self.upsert_value::<IntegerHeader>(root, bytes, value),
+            FieldValue::Int(value) => self.upsert_value::<IntegerItem>(root, bytes, value),
         }
     }
 
@@ -1103,9 +1104,12 @@ impl BM25 {
 
         fn pack_leaf<H: BlockHeader, const CAP: usize>(partition: Partition<H>) -> SizedLeaf<CAP> {
             let header_len = size_of::<H>();
+            let entry_count = partition.entries.len();
+            let used_bytes = partition.size_bytes;
+            let wasted_bytes = CAP - used_bytes;
 
             let mut leaf = SizedLeaf::empty();
-            leaf.count = partition.entries.len() as u16;
+            leaf.count = entry_count as u16;
 
             let mut suffix_start = CAP;
             for (index, (mut header, suffix)) in partition.entries.into_iter().enumerate() {
@@ -1120,6 +1124,7 @@ impl BM25 {
             }
 
             leaf.suffix_start = suffix_start as u16;
+
             leaf
         }
 
@@ -1245,10 +1250,10 @@ impl BM25 {
                 }
                 NodeKind::Leaf64 | NodeKind::Leaf256 | NodeKind::Leaf1K | NodeKind::Leaf4K => {
                     return self.with_leaf(node_ref, |leaf| {
-                        let (mut start, mut end) = (0, usize::from(leaf.count));
+                        let (mut start, mut end) = (0, leaf.count as usize);
                         while start < end {
                             let mid = start + (end - start) / 2;
-                            let header: IntegerHeader = read_block_header(leaf, mid)?;
+                            let header: IntegerItem = read_block_header(leaf, mid)?;
                             let entry_suffix = leaf.suffix(header.offset, usize::from(header.len));
                             match entry_suffix.cmp(suffix) {
                                 Ordering::Less => start = mid + 1,
@@ -1343,7 +1348,7 @@ impl BM25 {
                             }
                         }
 
-                        let updated_ref = self.grow_leaf::<TermHeader>(node_ref)?;
+                        let updated_ref = self.grow_leaf::<TermItem>(node_ref)?;
                         new_root = self.attach(parent, updated_ref)?.unwrap_or(new_root);
 
                         let path_changed = updated_ref.is_kind(NodeKind::Prefix);
@@ -1430,7 +1435,7 @@ impl BM25 {
         Ok(Some(self.arena.get(header.info)?))
     }
 
-    fn get_term_header(&self, s: &str) -> Result<Option<TermHeader>> {
+    fn get_term_header(&self, s: &str) -> Result<Option<TermItem>> {
         let mut key = s.as_bytes().to_vec();
         key.push(TERM_SENTINEL);
         let b = key.as_slice();
@@ -1442,7 +1447,7 @@ impl BM25 {
                 NodeKind::Leaf64 | NodeKind::Leaf256 | NodeKind::Leaf1K | NodeKind::Leaf4K => {
                     return self.with_leaf(node_ref, |leaf| {
                         for i in 0..leaf.count as usize {
-                            let header: TermHeader = read_block_header(leaf, i)?;
+                            let header: TermItem = read_block_header(leaf, i)?;
                             let suffix = leaf.suffix(header.offset, header.len as usize);
 
                             if suffix == &b[pos..] {
