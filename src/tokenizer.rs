@@ -4,21 +4,20 @@ use unicode_segmentation::UnicodeSegmentation;
 
 static STEMMER: LazyLock<Stemmer> = LazyLock::new(|| Stemmer::create(Algorithm::English));
 
-pub fn tokenize(text: &str) -> HashMap<String, u32> {
-    let mut map = HashMap::new();
+pub fn tokenize(text: &str, no_stemming: bool) -> HashMap<String, u32> {
+    let mut frequencies = HashMap::new();
 
-    UnicodeSegmentation::unicode_words(text).for_each(|word| {
+    for word in text.unicode_words() {
         let lowercase = word.to_lowercase();
 
-        match STEMMER.stem(&lowercase) {
-            Cow::Borrowed(_) => {
-                *map.entry(lowercase).or_insert(0) += 1;
-            }
-            Cow::Owned(stem) => {
-                *map.entry(stem).or_insert(0) += 1;
-            }
-        }
-    });
+        let token = if !no_stemming && let Cow::Owned(stem) = STEMMER.stem(&lowercase) {
+            stem
+        } else {
+            lowercase
+        };
 
-    map
+        *frequencies.entry(token).or_insert(0) += 1;
+    }
+
+    frequencies
 }

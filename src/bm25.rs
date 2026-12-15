@@ -1,10 +1,21 @@
 use crate::{
-    page_store::*, args::Args, io::IO, leaf::*, minheap::MinHeap, node::*, tokenizer::tokenize,
+    args::Args,
+    io::{IO, Location},
+    leaf::*,
+    minheap::MinHeap,
+    node::*,
+    page_store::*,
+    tokenizer::tokenize,
 };
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
 use smallvec::{SmallVec, smallvec};
-use std::{cmp::Ordering, collections::BTreeMap, sync::Arc, time::Instant};
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+    time::Instant,
+};
 
 const BM25_K1: f32 = 1.2;
 const BM25_B: f32 = 0.75;
@@ -95,14 +106,13 @@ pub struct IndexHeader {
     pub token_count: u32,
     pub schema: Schema,
     pub roots: Roots,
+    #[serde(default)]
+    pub no_stemming: bool,
 }
 
 impl IndexHeader {
-    fn new() -> Self {
-        let schema = Schema::new(&[
-            Field::new(FieldKind::String, "text"),
-            Field::new(FieldKind::Int, "docs"),
-        ]);
+    fn new(no_stemming: bool) -> Self {
+        let schema = Schema::new(&[Field::new(FieldKind::String, "text")]);
         Self {
             generation: 0,
             wal_cursor: 0,
@@ -110,6 +120,7 @@ impl IndexHeader {
             token_count: 0,
             schema: schema.clone(),
             roots: Roots::new(schema),
+            no_stemming,
         }
     }
 }
@@ -418,7 +429,12 @@ impl<'a> TokenCursor<'a> {
     }
 }
 
+pub(crate) fn doc_lengths_path(index_dir: &Location, generation: u32) -> Result<Location> {
+    index_dir.join(&format!("doc_lengths-{generation}.cbor"))
+}
+
 pub struct BM25 {
+    pub(crate) doc_lengths: HashMap<u32, u32>,
     pub generation: u32,
     pub wal_cursor: u32,
     pub doc_count: u32,
@@ -426,6 +442,7 @@ pub struct BM25 {
     pub schema: Schema,
     pub roots: Roots,
     pub store: PageStore,
+    pub no_stemming: bool,
 }
 
 impl BM25 {
@@ -436,10 +453,21 @@ impl BM25 {
         let header: IndexHeader = match io.get_uncached(&header_path).await {
             Ok(bytes) => serde_json::from_slice(&bytes)?,
             // TODO: Only create a new one when not found?
-            Err(_) => IndexHeader::new(),
+            Err(_) => IndexHeader::new(args.no_stemming),
+        };
+
+        ensure!(header.no_stemming == args.no_stemming,);
+
+        let doc_lengths = if header.generation == 0 {
+            HashMap::new()
+        } else {
+            let path = doc_lengths_path(&args.index_dir, header.generation)?;
+            let bytes = io.get_uncached(&path).await?;
+            ciborium::from_reader(bytes.as_ref())?
         };
 
         let bm25 = Self {
+            doc_lengths,
             generation: header.generation,
             wal_cursor: header.wal_cursor,
             doc_count: header.doc_count,
@@ -447,6 +475,7 @@ impl BM25 {
             schema: header.schema,
             roots: header.roots,
             store: PageStore::new(args, io.clone(), for_update),
+            no_stemming: header.no_stemming,
         };
 
         Ok(bm25)
@@ -1259,68 +1288,11 @@ impl BM25 {
         Ok(())
     }
 
-    pub fn get_doc_length(&self, mut node_ref: NodeRef, doc_id: u32) -> Result<u32> {
-        let doc_id_bytes = doc_id.to_be_bytes();
-        let mut suffix = doc_id_bytes.as_slice();
-
-        loop {
-            match node_ref.kind()? {
-                NodeKind::Prefix => {
-                    let prefix: Prefix = self.store.get(node_ref)?;
-                    let Some(rest) = suffix.strip_prefix(prefix.bytes()) else {
-                        break;
-                    };
-
-                    suffix = rest;
-                    node_ref = prefix.child;
-                }
-                NodeKind::Node4 | NodeKind::Node16 | NodeKind::Node48 | NodeKind::Node256 => {
-                    let Some((&key, rest)) = suffix.split_first() else {
-                        break;
-                    };
-
-                    let edge = Edge::new(node_ref, key);
-                    let Some(child_ref) = self.child_for(edge)? else {
-                        break;
-                    };
-
-                    suffix = rest;
-                    node_ref = child_ref;
-                }
-                NodeKind::Leaf64 | NodeKind::Leaf256 | NodeKind::Leaf1K | NodeKind::Leaf4K => {
-                    return self.with_leaf(node_ref, |leaf| {
-                        let (mut start, mut end) = (0, leaf.count as usize);
-                        while start < end {
-                            let mid = start + (end - start) / 2;
-                            let header: IntegerItem = read_block_item(leaf, mid)?;
-                            let entry_suffix = leaf.suffix(header.offset, header.len as usize);
-                            match entry_suffix.cmp(suffix) {
-                                Ordering::Less => start = mid + 1,
-                                Ordering::Greater => end = mid,
-                                Ordering::Equal => return Ok(header.value),
-                            }
-                        }
-
-                        bail!("missing document length for doc ID {doc_id}");
-                    });
-                }
-                _ => break,
-            }
-        }
-
-        bail!("missing document length for doc ID {doc_id}");
-    }
-
-    async fn set_doc_length(&mut self, doc_id: u32, len: u32) -> Result<()> {
-        let old_root = self.get_root("docs")?;
-        let doc_id_bytes = &doc_id.to_be_bytes();
-        let root = self.set_value(old_root, doc_id_bytes, FieldValue::Int(len))?;
-
-        if root != old_root {
-            self.set_root("docs", root)?;
-        }
-
-        Ok(())
+    pub fn get_doc_length(&self, doc_id: u32) -> Result<u32> {
+        self.doc_lengths
+            .get(&doc_id)
+            .copied()
+            .ok_or_else(|| anyhow!("Missing document length for {doc_id}"))
     }
 
     fn child_or_create(
@@ -1353,7 +1325,7 @@ impl BM25 {
 
     // TODO: CAS
     pub async fn add(&mut self, doc_id: u32, doc: &str) -> Result<()> {
-        let tokens = tokenize(doc);
+        let tokens = tokenize(doc, self.no_stemming);
 
         let old_root = self.get_root("text")?;
         let mut new_root = match old_root.kind()? {
@@ -1452,7 +1424,7 @@ impl BM25 {
             len = len + freq;
         }
 
-        self.set_doc_length(doc_id, len).await?;
+        self.doc_lengths.insert(doc_id, len);
         self.update_header(new_root, len)?;
 
         Ok(())
@@ -1548,8 +1520,7 @@ impl BM25 {
         }
 
         let started_at = Instant::now();
-        let tokens = tokenize(query);
-        let docs_root = self.get_root("docs")?;
+        let tokens = tokenize(query, self.no_stemming);
         let doc_length_weight = self.doc_length_weight();
 
         let mut cursors = SmallVec::<[TokenCursor; 8]>::new();
@@ -1633,7 +1604,7 @@ impl BM25 {
                 let doc_norm = if BM25_B == 0.0 {
                     BM25_BASE_DOC_NORM
                 } else {
-                    document_norm(doc_length_weight, self.get_doc_length(docs_root, doc_id)?)
+                    document_norm(doc_length_weight, self.get_doc_length(doc_id)?)
                 };
 
                 let mut score = 0.0;

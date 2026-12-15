@@ -40,6 +40,8 @@ impl Args {
 pub struct Args {
     #[arg(long)]
     pub no_cache: bool,
+    #[arg(long)]
+    pub no_stemming: bool,
     #[arg(long, default_value = "data/index", value_parser = parse_location)]
     pub index_dir: Location,
     #[arg(long, default_value = "data/docs", value_parser = parse_location)]

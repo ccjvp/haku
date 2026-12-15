@@ -15,7 +15,7 @@ from urllib.request import urlopen
 SEARCH_URL = "http://localhost:3001/query"
 TOP_K = 100
 WARMUP_SECONDS = 60
-MEASURED_PASSES = 10
+MEASURED_PASSES = 100
 TURBOPUFFER_LATENCIES_MS = {
     "san francisco": (7.5, 2.8),
     "the who": (57.3, 6.7),
@@ -90,6 +90,7 @@ def main():
     separators = ("-" * column_widths[0], *(
         "-" * (width - 1) + ":" for width in column_widths[1:]
     ))
+    print("haku warm localhost vs. published tpuf reference")
     for query_cell, *numeric_cells in (headers, separators, *rows):
         aligned_cells = [query_cell.ljust(column_widths[0])]
         aligned_cells.extend(

@@ -1,12 +1,12 @@
 use crate::{
     Args, BM25, IO,
-    page_store::{NodeLayout, get_page_path},
-    bm25::{IndexHeader, PostingPath, document_norm, tf_norm},
+    bm25::{IndexHeader, PostingPath, doc_lengths_path, document_norm, tf_norm},
     leaf::{
         IntegerItem, Leaf1K, Leaf4K, Leaf64, Leaf256, SizedLeaf, TermItem, UnsizedLeaf,
         read_block_item,
     },
     node::{Node4, Node16, Node48, Node256, NodeKind, NodeRef, Prefix, TermInfo},
+    page_store::{NodeLayout, get_page_path},
     wal,
 };
 use anyhow::{Context, Result, bail};
@@ -25,7 +25,6 @@ static UPDATE_GUARD: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 #[derive(Clone, Copy)]
 enum TreeKind {
     Term,
-    DocLength,
     Postings(PostingPath),
 }
 
@@ -39,18 +38,16 @@ impl TreeKind {
 }
 
 struct ScoreBounds {
-    docs_root: NodeRef,
     length_weight: f32,
     doc_norms: HashMap<u32, f32>,
 }
 
 impl ScoreBounds {
-    fn new(bm25: &BM25) -> Result<Self> {
-        Ok(Self {
-            docs_root: bm25.get_root("docs")?,
+    fn new(bm25: &BM25) -> Self {
+        Self {
             length_weight: bm25.doc_length_weight(),
             doc_norms: HashMap::new(),
-        })
+        }
     }
 
     fn leaf_max(&mut self, bm25: &BM25, leaf: &UnsizedLeaf, path: PostingPath) -> Result<f32> {
@@ -63,7 +60,7 @@ impl ScoreBounds {
             let doc_norm = match self.doc_norms.entry(doc_id) {
                 Entry::Occupied(entry) => *entry.get(),
                 Entry::Vacant(entry) => {
-                    let doc_len = bm25.get_doc_length(self.docs_root, doc_id)?;
+                    let doc_len = bm25.get_doc_length(doc_id)?;
                     *entry.insert(document_norm(self.length_weight, doc_len))
                 }
             };
@@ -212,13 +209,6 @@ impl CompactFrame {
     }
 
     fn next(&mut self, bm25: &BM25) -> Result<Option<Self>> {
-        // Doc length updates are recorded in the current generation
-        let is_old = self.node_ref.generation != bm25.generation;
-        let is_doc_length_tree = matches!(self.tree_kind, TreeKind::DocLength);
-        if is_old && is_doc_length_tree {
-            return Ok(None);
-        }
-
         let index = self.next_index;
         match self.node_ref.kind()? {
             NodeKind::Node4 | NodeKind::Node16 | NodeKind::Node48 | NodeKind::Node256 => {
@@ -293,9 +283,6 @@ impl CompactFrame {
                 self.replace_term_items(&mut leaf)?;
                 bm25.store.push(&leaf, bm25.generation)
             }
-            TreeKind::DocLength => bm25
-                .store
-                .copy::<SizedLeaf<CAP>>(self.node_ref, bm25.generation),
         }
     }
 
@@ -426,7 +413,7 @@ fn compact(
 }
 
 fn compact_generation(bm25: &mut BM25) -> Result<Range<u32>> {
-    let mut progress = Progress::new("compact", 2);
+    let progress = Progress::new("compact", 1);
     let first_page_id = bm25.store.get_next_page_id();
     bm25.store.clear_current();
 
@@ -434,13 +421,9 @@ fn compact_generation(bm25: &mut BM25) -> Result<Range<u32>> {
         bm25,
         "text",
         TreeKind::Term,
-        Some(&mut ScoreBounds::new(bm25)?),
+        Some(&mut ScoreBounds::new(bm25)),
     )?;
     bm25.set_root("text", text_root)?;
-    progress.advance();
-
-    let docs_root = compact(bm25, "docs", TreeKind::DocLength, None)?;
-    bm25.set_root("docs", docs_root)?;
     progress.finish();
 
     let next_page_id = bm25.store.get_next_page_id();
@@ -469,6 +452,11 @@ async fn write_generation(bm25: &BM25, io: &IO, args: &Args, page_ids: Range<u32
         progress.advance();
     }
 
+    let lengths_path = doc_lengths_path(index_dir, bm25.generation)?;
+    let mut lengths_bytes = Vec::new();
+    ciborium::into_writer(&bm25.doc_lengths, &mut lengths_bytes)?;
+    io.write(&lengths_path, &lengths_bytes).await?;
+
     let header_path = index_dir.join("header.json")?;
     let header = IndexHeader {
         generation: bm25.generation,
@@ -477,6 +465,7 @@ async fn write_generation(bm25: &BM25, io: &IO, args: &Args, page_ids: Range<u32
         token_count: bm25.token_count,
         schema: bm25.schema.clone(),
         roots: bm25.roots.clone(),
+        no_stemming: bm25.no_stemming,
     };
 
     let header_bytes = serde_json::to_vec(&header)?;
