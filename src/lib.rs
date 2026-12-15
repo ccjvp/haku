@@ -1,4 +1,4 @@
-mod allocator;
+mod page_store;
 mod args;
 mod bm25;
 mod io;

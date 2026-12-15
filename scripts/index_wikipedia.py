@@ -1,4 +1,4 @@
-"""Post JSONL Wikipedia articles to a running Haku server."""
+"""Post the Search Benchmark Game Wikipedia corpus to a running Haku server."""
 
 import argparse
 import json
@@ -9,7 +9,7 @@ from urllib.request import Request, urlopen
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("input", help="JSONL file produced by download_wikipedia.py")
+    parser.add_argument("input", help="corpus.json produced by Search Benchmark Game's make corpus")
     parser.add_argument(
         "--server", default="http://127.0.0.1:3001", help="Haku server base URL"
     )
@@ -34,14 +34,17 @@ def main():
             try:
                 article = json.loads(line)
                 row = dict(article)
-                row["id"] = int(row["id"])
+                source_url = row["id"]
+                if not isinstance(source_url, str) or not source_url:
+                    raise ValueError("expected a nonempty URL as the benchmark document ID")
+                row["url"] = source_url
+                row["id"] = line_number
             except (json.JSONDecodeError, TypeError, KeyError, ValueError) as error:
                 raise SystemExit(
                     f"Invalid article on line {line_number}: {error}"
                 ) from error
 
-            article_name = row.get("title") or row.get("id", "?")
-            # Preserve all row fields, converting only id to the server's numeric type.
+            article_name = row.get("title") or row.get("url") or row["id"]
             body = json.dumps(
                 {"upsert_rows": [row]},
                 ensure_ascii=False,

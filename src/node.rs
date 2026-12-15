@@ -1,4 +1,4 @@
-use super::allocator::NodeLayout;
+use super::page_store::NodeLayout;
 use anyhow::{Result, bail, ensure};
 use bytemuck::{CheckedBitPattern, NoUninit, Pod, Zeroable};
 use serde::{Deserialize, Serialize};
@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 #[repr(C)]
 pub struct TermInfo {
     pub doc_count: u32,
-    pub total_freq: u32,
+    pub tf: u32,
     pub max_tf: u32,
     pub postings: NodeRef,
 }
@@ -41,6 +41,31 @@ pub enum NodeKind {
     Inline = 9,
     Prefix = 10,
     TermInfo = 11,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LeafKind {
+    Leaf64,
+    Leaf256,
+    Leaf1K,
+    Leaf4K,
+}
+
+impl NodeKind {
+    pub(crate) fn leaf_kind(self) -> Option<LeafKind> {
+        match self {
+            Self::Leaf64 => Some(LeafKind::Leaf64),
+            Self::Leaf256 => Some(LeafKind::Leaf256),
+            Self::Leaf1K => Some(LeafKind::Leaf1K),
+            Self::Leaf4K => Some(LeafKind::Leaf4K),
+            Self::Empty | Self::Node4 | Self::Node16 | Self::Node48 | Self::Node256
+            | Self::Inline | Self::Prefix | Self::TermInfo => None,
+        }
+    }
+
+    pub(crate) fn is_block_leaf(self) -> bool {
+        self.leaf_kind().is_some()
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Zeroable, Pod, Default, Serialize, Deserialize)]

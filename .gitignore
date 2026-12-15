@@ -12,4 +12,4 @@
 .DS_Store
 
 profile.json.gz
-wikipedia.jsonl
+corpus.json

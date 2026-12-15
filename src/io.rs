@@ -138,13 +138,7 @@ impl IO {
         limit: Option<usize>,
         use_cache: bool,
     ) -> Result<Bytes> {
-        let end = match limit {
-            Some(limit) => match start.checked_add(limit) {
-                Some(end) => Some(end),
-                None => bail!("requested range end overflows usize"),
-            },
-            None => None,
-        };
+        let end = limit.map(|limit| start + limit);
 
         let id = match end {
             Some(end) => range_id(location, start, end),
@@ -306,13 +300,7 @@ impl IO {
             let mut body = response.into_body();
             let mut bytes = vec![];
             while let Some(chunk) = body.data().await {
-                let chunk = chunk?;
-                let new_length = bytes.len().checked_add(chunk.len());
-
-                match new_length {
-                    Some(_) => bytes.extend_from_slice(&chunk),
-                    None => bail!("HTTP response length overflow"),
-                }
+                bytes.extend_from_slice(&chunk?);
             }
 
             if let Some(expected_range) = range.as_ref() {

@@ -54,7 +54,7 @@ fn page_key(node_ref: NodeRef) -> PageKey {
 
 type Current = BTreeMap<(u32, NodeKind), (u32, u32)>;
 
-pub struct PageArena {
+pub struct PageStore {
     args: Args,
     io: Arc<IO>,
     pages: Pages,
@@ -63,7 +63,7 @@ pub struct PageArena {
     current: Mutex<Current>,
 }
 
-impl PageArena {
+impl PageStore {
     pub fn new(args: &Args, io: Arc<IO>, for_update: bool) -> Self {
         Self {
             args: args.clone(),
@@ -124,10 +124,11 @@ impl PageArena {
         ensure!(self.for_update);
         ensure!(align_of::<T>() <= align_of::<u32>());
 
-        let kind = T::KIND;
         let data = bytemuck::bytes_of(node);
+        ensure!(!data.is_empty() && data.len() <= PAGE_SIZE);
+
+        let kind = T::KIND;
         let size = data.len() as u32;
-        ensure!(size > 0 && size <= PAGE_SIZE_U32);
 
         let mut current = self.current.lock();
         if let Some((page_id, offset)) = current.get_mut(&(generation, kind)) {
@@ -135,7 +136,7 @@ impl PageArena {
 
             if end <= PAGE_SIZE_U32 {
                 let key = (generation, *page_id);
-                let slot = u16::try_from(*offset / size)?;
+                let slot = (*offset / size) as u16;
 
                 return self.with_page_mut(key, |page| {
                     let bytes = bytemuck::cast_slice_mut(page);

@@ -1,5 +1,5 @@
 use super::{
-    allocator::NodeLayout,
+    page_store::NodeLayout,
     node::{NodeKind, NodeRef},
 };
 use anyhow::{Result, ensure};
@@ -14,10 +14,16 @@ pub struct IntegerItem {
     pub len: u16,
 }
 
-// A fixed-size header for a value stored in a block leaf,
+// A fixed-size item for a value stored in a block leaf,
 // pointing at the key suffix that completes its lookup
-pub trait BlockHeader: CheckedBitPattern + NoUninit {
+pub trait BlockItem: CheckedBitPattern + NoUninit {
     type Value: Copy;
+    type Header: Pod;
+    const ITEMS_START: usize = size_of::<Self::Header>();
+
+    fn item_start(index: usize) -> usize {
+        Self::ITEMS_START + index * size_of::<Self>()
+    }
 
     fn new(value: Self::Value, offset: u16, len: u16) -> Self;
     fn offset(&self) -> u16;
@@ -26,8 +32,9 @@ pub trait BlockHeader: CheckedBitPattern + NoUninit {
     fn set_suffix(&mut self, offset: u16, len: u16);
 }
 
-impl BlockHeader for IntegerItem {
+impl BlockItem for IntegerItem {
     type Value = u32;
+    type Header = f32;
 
     fn new(value: u32, offset: u16, len: u16) -> Self {
         Self { value, offset, len }
@@ -59,8 +66,9 @@ pub struct TermItem {
     pub len: u16,
 }
 
-impl BlockHeader for TermItem {
+impl BlockItem for TermItem {
     type Value = NodeRef;
+    type Header = ();
 
     fn new(info: NodeRef, offset: u16, len: u16) -> Self {
         Self { info, offset, len }
@@ -89,7 +97,7 @@ impl BlockHeader for TermItem {
 pub struct BlockLeaf<D: ?Sized> {
     pub count: u16,
     pub suffix_start: u16,
-    // Headers grow from the start of `data` and
+    // Items grow from the end of the optional leaf header and
     // suffixes which complete lookups from the back
     pub data: D,
 }
@@ -97,29 +105,38 @@ pub struct BlockLeaf<D: ?Sized> {
 pub type UnsizedLeaf = BlockLeaf<[u8]>;
 
 impl UnsizedLeaf {
+    pub fn header<I: BlockItem>(&self) -> I::Header {
+        bytemuck::pod_read_unaligned(&self.data[..I::ITEMS_START])
+    }
+
+    pub fn set_header<I: BlockItem>(&mut self, header: I::Header) {
+        self.data[..I::ITEMS_START].copy_from_slice(bytemuck::bytes_of(&header));
+    }
+
     pub fn suffix(&self, offset: u16, len: usize) -> &[u8] {
         assert!(offset >= self.suffix_start);
-        let start = usize::from(offset);
+        let start = offset as usize;
         &self.data[start..start + len]
     }
 }
 
-pub fn read_block_header<T: CheckedBitPattern>(leaf: &UnsizedLeaf, index: usize) -> Result<T> {
+pub fn read_block_item<I: BlockItem>(leaf: &UnsizedLeaf, index: usize) -> Result<I> {
     ensure!(index < leaf.count as usize,);
 
-    let header_len = size_of::<T>();
-    let start = index * header_len;
-    let end = start + header_len;
+    let start = I::item_start(index);
+    let end = start + size_of::<I>();
 
     match bytemuck::checked::try_pod_read_unaligned(&leaf.data[start..end]) {
-        Ok(header) => Ok(header),
-        Err(error) => anyhow::bail!("invalid block header: {error:?}"),
+        Ok(item) => Ok(item),
+        Err(error) => anyhow::bail!("invalid block item: {error:?}"),
     }
 }
 
 pub type SizedLeaf<const CAP: usize> = BlockLeaf<[u8; CAP]>;
 
 impl<const CAP: usize> SizedLeaf<CAP> {
+    pub const CAPACITY: usize = CAP;
+
     const CAP_U16: u16 = {
         assert!(CAP <= u16::MAX as usize);
         CAP as u16
@@ -137,20 +154,19 @@ impl<const CAP: usize> SizedLeaf<CAP> {
         Self::new(0, Self::CAP_U16)
     }
 
-    pub fn grow_from<H: BlockHeader, const SRC: usize>(source: &SizedLeaf<SRC>) -> Result<Self> {
+    pub fn grow_from<H: BlockItem, const SRC: usize>(source: &SizedLeaf<SRC>) -> Result<Self> {
         ensure!(CAP > SRC);
         let growth = (CAP - SRC) as u16;
         let mut grown = Self::new(source.count, source.suffix_start + growth);
 
+        grown.data[..H::ITEMS_START].copy_from_slice(&source.data[..H::ITEMS_START]);
         for index in 0..source.count as usize {
-            let mut header: H = read_block_header(source, index)?;
-            header.set_offset(header.offset() + growth);
+            let mut item: H = read_block_item(source, index)?;
+            item.set_offset(item.offset() + growth);
 
-            let header_size = size_of::<H>();
-            let header_start = index * header_size;
-            let header_range = header_start..header_start + header_size;
-            let bytes = bytemuck::bytes_of(&header);
-            grown.data[header_range].copy_from_slice(bytes)
+            let item_start = H::item_start(index);
+            let item_range = item_start..item_start + size_of::<H>();
+            grown.data[item_range].copy_from_slice(bytemuck::bytes_of(&item));
         }
 
         let suffix_src = source.suffix_start as usize;

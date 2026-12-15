@@ -1,5 +1,5 @@
 use crate::io::{IO, Location};
-use anyhow::{Result, bail};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::{io::ErrorKind, str};
 use tokio::sync::Mutex;
@@ -53,10 +53,7 @@ pub async fn append(io: &IO, wal_loc: &Location, docs: &[WalDoc]) -> Result<()> 
         let doc_loc = wal_loc.join(&next_id.to_string())?;
         io.write(&doc_loc, &bytes).await?;
 
-        next_id = match next_id.checked_add(1) {
-            Some(id) => id,
-            None => bail!("WAL document id overflow"),
-        };
+        next_id += 1;
     }
 
     write_sequence(io, wal_loc, "next_id", next_id).await?;

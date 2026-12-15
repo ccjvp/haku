@@ -2,30 +2,23 @@ Experimental BM25 full-text indexing inspired by DuckDB’s adaptive radix trees
 
 ## Quickstart
 
-Requires Rust, Python 3, and curl.
-
-Start the server:
+Requires Rust and curl. From the repository root, start haku:
 
 ```sh
-# Listens on http://127.0.0.1:3001
 cargo run --release
 ```
 
-In another terminal, download and index some Wikipedia articles, then run a query:
+Once the server is listening on `http://127.0.0.1:3001`, open another terminal and upload one document, then request an index update:
 
 ```sh
-# Install the Wikipedia downloader dependencies and download sample data
-python3 -m pip install pyarrow huggingface_hub
-python3 scripts/download_wikipedia.py --limit 1000 --output wikipedia.jsonl
-
-# Index documents, check server logs for progress
-python3 scripts/index_wikipedia.py wikipedia.jsonl
-
-# Index documents
 curl -X POST http://127.0.0.1:3001/ \
   -H 'Content-Type: application/json' \
-  -d '{"upsert_rows":[{"id":1,"name":"notes.txt","text":"something cool"}]}'
+  -d '{"upsert_rows":[{"id":1,"text":"The quick brown fox jumps over the lazy dog."}]}'
+curl -X POST http://127.0.0.1:3001/update
+```
 
-# Run a query
-curl 'http://127.0.0.1:3001/query?q=something+cool'
+The update runs in the background. Once it finishes, restart the server to load the updated index. Then search for the document:
+
+```sh
+curl 'http://127.0.0.1:3001/query?q=fox'
 ```
